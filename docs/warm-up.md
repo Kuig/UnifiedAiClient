@@ -14,12 +14,12 @@ soon as you are measuring or comparing timings.
 ```python
 from unified_ai_client import warm_up
 
-warm_up("google", "gemini-2.5-flash", file_paths=["paper.pdf"])
+warm_up("google", "gemini-3.8-flash", file_paths=["paper.pdf"])
 
 # The upload, the TLS handshake and the client construction are already paid for.
 response = call_ai(
     provider="google",
-    model="gemini-2.5-flash",
+    model="gemini-3.8-flash",
     prompt="Summarize the attached paper.",
     file_path=["paper.pdf"],
 )

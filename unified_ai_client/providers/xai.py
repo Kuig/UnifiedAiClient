@@ -20,8 +20,7 @@ class XAiProvider(OpenAiCompatProvider):
         # low/medium/high (default)/xhigh; reasoning cannot be turned off.
         ("grok-4.7", "low", "xhigh"),
         ("grok-4.6", "low", "xhigh"),
-        # low/medium/high (default), no xhigh, cannot be turned off.
-        ("grok-4.5", "low", "high"),
+        ("grok-4.5", "low", "xhigh"),
         # Default low; the only one documented to take "none".
         ("grok-4.3", "none", "high"),
         # low (default) and high only.

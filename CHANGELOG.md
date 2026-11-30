@@ -26,14 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `thinking=False` asks for the lowest reasoning level each model accepts, and
   `thinking=True` for a level above its default, looked up per model family where the
-  accepted values differ. `False` now sends `minimal` to GPT-5, `low` to the o-series,
-  GPT-6, Mistral Large 4, Grok 4.5 to 4.7, Grok 3 Mini and Groq's GPT-OSS, where `none`
-  is a 400; `True` sends `xhigh` to Grok 4.6 and 4.7, whose default is `high`, and
-  `default` to Groq's Qwen. Unknown names keep `none` and `high`. Verified offline only.
-- On `google`, `thinking=False` sends each line's floor instead of a flat `MINIMAL` or a
-  budget of 0, which were 400s on 2.5 Pro, 3.1 Pro, 3.7 and 3.8 Flash and the `-latest`
-  aliases (verified live). A model name without a version is now read as a recent one
-  and gets a `thinking_level`, like the aliases it names.
+  accepted values differ. `False` now sends `low` to GPT-6, Mistral Large 4, Grok 4.5 to
+  4.7, Grok 3 Mini and Groq's GPT-OSS, where `none` is a 400; `True` sends `xhigh` to
+  Grok 4.5 to 4.7, whose default is `high`, and `default` to Groq's Qwen. Unknown names
+  keep `none` and `high`, which now include GPT-5 before 5.1 and the o-series, all
+  retired or shutting down on December 11, 2026. Verified offline only.
+- On `google`, `thinking=False` sends each line's floor instead of a flat `MINIMAL`,
+  which was a 400 on 3.1 Pro, 3.7 and 3.8 Flash and the `-latest` aliases (verified
+  live). Gemini 2.5 Flash and Flash-Lite keep a budget of 0; 2.5 Pro, which refused it,
+  is retired on December 1, 2026 and gets no floor of its own. A model name without a version is now read as a recent one and gets a
+  `thinking_level`, like the aliases it names.
 - On `anthropic`, `thinking=True` on Claude 4.6 and later also sends
   `output_config.effort: "high"`: above or at the default, never `xhigh` or `max`.
 - The OpenAI-compatible hook is now `_reasoning_payload(thinking, model)`; a subclass
@@ -42,6 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{"content": [...], "container": id}` instead of the bare list of content blocks, so a
   history carries the code execution container along. The state stays opaque, and a
   history saved by an earlier version, with the list, still replays.
+- The live tests and the documentation examples moved off `gemini-2.5-pro` and
+  `gemini-2.5-flash`, which Google retires on December 1, 2026, and off
+  `gemini-3.5-flash`, which the API already routes to `gemini-3.6-flash`. Tests about
+  Gemini 2.x behaviour now run on `gemini-2.5-flash-lite`.
+
+### Removed
+
+- On `google`, the `thinking_budget` of 1024 sent with `thinking=True` to models older
+  than Gemini 2.5. Every one of them is retired, on the Gemini Developer API and on
+  Vertex AI alike; a Gemini 2.x name now gets the 2.5 budget.
 
 ### Fixed
 

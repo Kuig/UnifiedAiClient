@@ -152,11 +152,11 @@ class GoogleProvider(BaseProvider):
     SUPPORTS_WEB_SEARCH: bool = True
 
     # The code_execution tool: Python in Google's sandbox, 30 s per run, charts
-    # returned inline. Verified live on gemini-2.5-flash and gemini-3.5-flash.
+    # returned inline. Verified live on gemini-2.5-flash, -flash-lite and gemini-3.6-flash.
     SUPPORTS_CODE_EXECUTION: bool = True
 
-    # FunctionCallingConfig(mode="NONE"). Honoured by gemini-2.5-flash, but
-    # after a tool history gemini-3.5-flash still returns a function_call when
+    # FunctionCallingConfig(mode="NONE"). Honoured by gemini-2.5-flash(-lite), but
+    # after a tool history gemini-3.6-flash still returns a function_call when
     # it wants another tool and the closing prompt does not tell it to answer
     # (seen live), with or without the declarations.
     TOOL_CHOICE_FIELD: bool = True
@@ -179,9 +179,6 @@ class GoogleProvider(BaseProvider):
         ("flash", (3, 0), "MINIMAL"),
     )
     _MIN_THINKING_LEVEL_FALLBACK: str = "LOW"
-    # Budget form, Gemini 2.5: Pro cannot switch thinking off ("Budget 0 is
-    # invalid", live), its floor is 128; Flash and Flash-Lite take 0.
-    _MIN_THINKING_BUDGET: dict[str, int] = {"pro": 128, "flash": 0, "flash-lite": 0}
 
     def __init__(self, config: ProviderConfig, api_key: str | None = None) -> None:
         """Initialize the Google provider.
@@ -376,10 +373,8 @@ class GoogleProvider(BaseProvider):
                     )
                 except AttributeError:
                     kwargs["thinking_level"] = "HIGH"
-            elif version == (2, 5):
-                kwargs["thinking_budget"] = 24576
             else:
-                kwargs["thinking_budget"] = 1024
+                kwargs["thinking_budget"] = 24576
 
         kwargs["include_thoughts"] = True
         return types.ThinkingConfig(**kwargs)
@@ -389,9 +384,9 @@ class GoogleProvider(BaseProvider):
     ) -> str | int:
         """The lowest thinking control this model accepts, for thinking=False.
 
-        Sending a level or budget below the floor is a 400 (MINIMAL on 3.1
-        Pro and 3.7 Flash, a budget of 0 on 2.5 Pro), so the floor is looked
-        up per line and version. A name without a version is read as the
+        Sending a level below the floor is a 400 (MINIMAL on 3.1 Pro and 3.7
+        Flash), so the floor is looked up per line and version; Gemini 2.5
+        takes a budget of 0. A name without a version is read as the
         newest of its line, as ``_build_config()`` does for search: the
         ``-latest`` aliases point at 3.x models, where a budget of 0 is a 400
         on ``gemini-flash-lite-latest`` (live).
@@ -404,15 +399,14 @@ class GoogleProvider(BaseProvider):
             A ``thinking_level`` name from Gemini 3 on (and for a name without
             a version), a ``thinking_budget`` before that.
         """
+        if version is not None and version < (3, 0):
+            return 0
         name = model_name.lower()
         line = (
             "flash-lite" if "flash-lite" in name
             else "flash" if "flash" in name
-            else "pro" if "pro" in name
             else ""
         )
-        if version is not None and version < (3, 0):
-            return self._MIN_THINKING_BUDGET.get(line, 0)
         for rule_line, since, level in self._MIN_THINKING_LEVELS:
             if rule_line == line and (version is None or version >= since):
                 return level
@@ -757,7 +751,7 @@ class GoogleProvider(BaseProvider):
         if request.tools and built_in:
             # Gemini 3 answers 400 to a built-in tool beside function
             # declarations unless the server-side invocations are returned too
-            # (verified live on gemini-3.5-flash, for search and code alike).
+            # (verified live on gemini-3.6-flash, for search and code alike).
             # Search then comes back as tool_call/tool_response Parts, code
             # still as executable_code/code_execution_result; both are kept in
             # provider_state for replay.
@@ -855,7 +849,7 @@ class GoogleProvider(BaseProvider):
 
         The code arrives as ``executable_code`` Parts and the result as
         ``code_execution_result`` Parts, paired by ``id`` (verified live on
-        gemini-3.5-flash; a result without one goes to the latest run still
+        gemini-3.6-flash; a result without one goes to the latest run still
         waiting). A chart arrives as an ``inline_data`` Part whose
         ``display_name`` is the file name; ``output`` is absent when the code
         printed nothing.
@@ -916,7 +910,7 @@ class GoogleProvider(BaseProvider):
         declarations, with server-side invocations on, the same search arrives
         as a ``tool_call`` Part (its ``queries``) and a ``tool_response`` Part
         (the suggestions), and the metadata may be absent (verified live on
-        gemini-3.5-flash). Both are read.
+        gemini-3.6-flash). Both are read.
 
         The chunk URIs are Google's redirect links and the titles the sites'
         domains; they are reported as they come, since resolving each link

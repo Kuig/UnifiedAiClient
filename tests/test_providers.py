@@ -1581,7 +1581,7 @@ class TestGoogleOffline(unittest.TestCase):
         self.assertIs(cfg_g25_off.include_thoughts, True)
 
         cfg_other_off = provider._build_thinking_config(
-            thinking=False, model_name="gemini-2.0-flash"
+            thinking=False, model_name="gemini-2.5-flash-lite"
         )
         self.assertIsNotNone(cfg_other_off)
         self.assertEqual(cfg_other_off.thinking_budget, 0)
@@ -1596,22 +1596,15 @@ class TestGoogleOffline(unittest.TestCase):
         self.assertIs(cfg_g3_on.include_thoughts, True)
 
         cfg_g25_on = provider._build_thinking_config(
-            thinking=True, model_name="gemini-2.5-pro"
+            thinking=True, model_name="gemini-2.5-flash-lite"
         )
         self.assertIsNotNone(cfg_g25_on)
         self.assertEqual(cfg_g25_on.thinking_budget, 24576)
         self.assertIs(cfg_g25_on.include_thoughts, True)
 
-        cfg_other_on = provider._build_thinking_config(
-            thinking=True, model_name="gemini-1.5-pro"
-        )
-        self.assertIsNotNone(cfg_other_on)
-        self.assertEqual(cfg_other_on.thinking_budget, 1024)
-        self.assertIs(cfg_other_on.include_thoughts, True)
-
         # 3. thinking="default" (provider defaults, but capture thoughts)
         cfg_default = provider._build_thinking_config(
-            thinking="default", model_name="gemini-2.5-pro"
+            thinking="default", model_name="gemini-2.5-flash-lite"
         )
         self.assertIsNotNone(cfg_default)
         self.assertIs(cfg_default.include_thoughts, True)
@@ -1677,9 +1670,9 @@ class TestLivePongSmoke(RequiresCredential, unittest.TestCase):
     """
 
     _CASES: dict[str, tuple[str, str]] = {
-        "google": ("gemini-2.5-flash", "google_api_key"),
+        "google": ("gemini-3.8-flash", "google_api_key"),
         "anthropic": ("claude-haiku-5-5", "anthropic_api_key"),
-        "openai": ("gpt-4o-mini", "openai_api_key"),
+        "openai": ("gpt-6-luna", "openai_api_key"),
     }
 
     def test_replies_to_a_trivial_prompt(self) -> None:
@@ -1733,7 +1726,7 @@ class TestToolLoopLive(RequiresCredential, unittest.TestCase):
         self._loop("anthropic", "claude-sonnet-5-5", "anthropic_api_key")
 
     def test_google_tool_loop_on_gemini_3(self) -> None:
-        self._loop("google", "gemini-3.5-flash", "google_api_key")
+        self._loop("google", "gemini-3.6-flash", "google_api_key")
 
     def _closing(self, provider: str, model: str, secrets_key: str):
         from unified_ai_client import call_ai
@@ -1757,16 +1750,16 @@ class TestToolLoopLive(RequiresCredential, unittest.TestCase):
         self.assertGreater(len(response.text), 0)
 
     def test_google_closing_turn_with_tool_choice_none(self) -> None:
-        response = self._closing("google", "gemini-2.5-flash", "google_api_key")
+        response = self._closing("google", "gemini-2.5-flash-lite", "google_api_key")
         self.assertEqual(response.tool_calls, [])
         self.assertGreater(len(response.text), 0)
 
     def test_gemini_3_accepts_the_closing_turn(self) -> None:
         """Accepted, signatures and all. Not asserted to be call-free: after a
-        tool history gemini-3.5-flash may still return a function_call under
+        tool history gemini-3.6-flash may still return a function_call under
         mode NONE (seen live with an empty closing prompt, and when the user
         asks for another tool)."""
-        response = self._closing("google", "gemini-3.5-flash", "google_api_key")
+        response = self._closing("google", "gemini-3.6-flash", "google_api_key")
         self.assertTrue(response.text or response.tool_calls)
 
 
@@ -1803,7 +1796,7 @@ class TestWebSearchLive(RequiresCredential, unittest.TestCase):
             self.assertTrue(source.url.startswith("http"), source.url)
 
     def test_google(self) -> None:
-        response = self._search("google", "gemini-3.5-flash", "google_api_key")
+        response = self._search("google", "gemini-3.6-flash", "google_api_key")
         self._assert_grounded(response)
         self.assertGreater(len(response.grounding.queries), 0)
         self.assertIsNotNone(response.grounding.search_suggestions)
@@ -1817,7 +1810,7 @@ class TestWebSearchLive(RequiresCredential, unittest.TestCase):
             parameters={"type": "object", "properties": {"city": {"type": "string"}},
                         "required": ["city"]},
         )
-        response = self._search("google", "gemini-3.5-flash", "google_api_key",
+        response = self._search("google", "gemini-3.6-flash", "google_api_key",
                                 tools=[unused])
         self._assert_grounded(response)
 
@@ -1858,7 +1851,7 @@ class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
 
     def test_a_computation_runs_and_prints(self) -> None:
         response = self._run(
-            "gemini-3.5-flash",
+            "gemini-3.6-flash",
             "Run Python code to compute the sum of the first 50 prime numbers.",
         )
         self._assert_ran(response)
@@ -1867,7 +1860,7 @@ class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
 
     def test_a_chart_comes_back_as_a_file(self) -> None:
         response = self._run(
-            "gemini-3.5-flash",
+            "gemini-3.6-flash",
             "Run Python with matplotlib to plot y=x^2 for x from 0 to 10 and show it.",
         )
         self._assert_ran(response)
@@ -1880,7 +1873,7 @@ class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
 
     def test_gemini_2_runs_code_alone(self) -> None:
         response = self._run(
-            "gemini-2.5-flash", "Run Python code to compute 37 * 41.",
+            "gemini-2.5-flash-lite", "Run Python code to compute 37 * 41.",
         )
         self._assert_ran(response)
 
@@ -1892,7 +1885,7 @@ class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
         prompt = ("Use get_weather for Rome, and run Python code to compute 37 * 41. "
                   "Then report both in one sentence.")
         tools = _loop_tools()
-        response = self._run("gemini-3.5-flash", prompt, tools=tools)
+        response = self._run("gemini-3.6-flash", prompt, tools=tools)
         history: list[dict] = [{"role": "user", "content": prompt}]
         rounds = 0
         while response.tool_calls and rounds < 3:
@@ -1902,7 +1895,7 @@ class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
                 ToolResult(call_id=tc.id, name=tc.name, content="22C and sunny").to_message()
                 for tc in response.tool_calls
             )
-            response = self._run("gemini-3.5-flash", "", messages=history, tools=tools)
+            response = self._run("gemini-3.6-flash", "", messages=history, tools=tools)
         if not rounds:
             self.skipTest("the model answered without calling a tool")
         self.assertGreater(len(response.text), 0)
@@ -1921,7 +1914,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
             from unified_ai_client import call_ai
             response = call_ai(
                 provider="google",
-                model="gemini-2.5-flash",
+                model="gemini-3.8-flash",
                 prompt="What colour is mentioned in the attached file? Reply in one word.",
                 file_path=tmp,
                 temperature=0.0,
@@ -1936,7 +1929,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
         from unified_ai_client import call_ai
         response = call_ai(
             provider="google",
-            model="gemini-2.5-flash",
+            model="gemini-2.5-flash-lite",
             prompt="What is 2+2? Think step by step.",
             thinking=True,
             temperature=0.0,
@@ -1949,7 +1942,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
         from unified_ai_client import call_ai
         response = call_ai(
             provider="google",
-            model="gemini-2.5-flash",
+            model="gemini-2.5-flash-lite",
             prompt="What is 2+2? Think step by step.",
             thinking="default",
             temperature=0.0,
@@ -1966,7 +1959,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
         MINIMAL to 3.7 and 3.8 Flash, all 400s.
         """
         from unified_ai_client import call_ai
-        for model in ("gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-3.8-flash",
+        for model in ("gemini-2.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3.8-flash",
                       "gemini-flash-latest", "gemini-flash-lite-latest"):
             with self.subTest(model=model):
                 response = call_ai(
@@ -1976,7 +1969,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
                 self.assertGreater(len(response.text), 0)
 
     def test_google_live_tool_calling(self) -> None:
-        """Live Google test: gemini-2.5-flash tool calling (two-turn).
+        """Live Google test: gemini-2.5-flash-lite tool calling (two-turn).
 
         The second call passes the full conversation history including the
         assistant's intermediate tool_calls turn so the provider converts it to
@@ -2005,7 +1998,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
 
         response = call_ai(
             provider="google",
-            model="gemini-2.5-flash",
+            model="gemini-2.5-flash-lite",
             prompt=prompt,
             tools=tools,
             temperature=0.0,
@@ -2013,7 +2006,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
         )
 
         if not response.tool_calls:
-            self.skipTest("gemini-2.5-flash did not produce a tool call")
+            self.skipTest("gemini-2.5-flash-lite did not produce a tool call")
 
         tc = response.tool_calls[0]
         self.assertEqual(tc.name, "get_weather")
@@ -2038,7 +2031,7 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
 
         final = call_ai(
             provider="google",
-            model="gemini-2.5-flash",
+            model="gemini-2.5-flash-lite",
             prompt=prompt,
             messages=[
                 {"role": "user", "content": prompt},

@@ -651,19 +651,15 @@ class TestOpenAiCompatReasoning(unittest.TestCase):
     _LEVELS = {
         ("openai", "gpt-5.1"): ("none", "high"),
         ("openai", "gpt-5.6-pro"): ("none", "high"),
-        ("openai", "gpt-5"): ("minimal", "high"),
-        ("openai", "gpt-5-mini"): ("minimal", "high"),
-        ("openai", "gpt-5-2025-08-07"): ("minimal", "high"),
-        ("openai", "o3"): ("low", "high"),
-        ("openai", "o4-mini"): ("low", "high"),
         ("openai", "gpt-6"): ("low", "high"),
+        ("openai", "gpt-6.2-sol"): ("low", "high"),
         ("openai", "unknown-model"): ("none", "high"),
         ("mistral", "mistral-large-4-0"): ("low", "high"),
         ("mistral", "mistral-medium-3-5"): ("none", "high"),
         ("mistral", "mistral-small-latest"): ("none", "high"),
         ("xai", "grok-4.7"): ("low", "xhigh"),
         ("xai", "grok-4.6-fast"): ("low", "xhigh"),
-        ("xai", "grok-4.5"): ("low", "high"),
+        ("xai", "grok-4.5"): ("low", "xhigh"),
         ("xai", "grok-4.3"): ("none", "high"),
         ("xai", "grok-3-mini"): ("low", "high"),
         ("groq", "openai/gpt-oss-120b"): ("low", "high"),
@@ -796,7 +792,7 @@ class TestReasoningTraceAlwaysRequested(unittest.TestCase):
 
     def test_google_asks_for_thoughts_in_every_branch(self) -> None:
         provider = _provider_class("google", "GoogleProvider")(ProviderConfig(), api_key="k")
-        for model in ("gemini-3.5-flash", "gemini-3-pro-preview", "gemini-2.5-pro",
+        for model in ("gemini-3.5-flash", "gemini-3-pro-preview", "gemini-2.5-flash-lite",
                       "gemini-2.5-flash", "gemini-4-hydrogen", "gemini-flash-latest"):
             for thinking in self._THINKING:
                 with self.subTest(model=model, thinking=thinking):
@@ -2892,9 +2888,8 @@ class TestGeminiGeneration(unittest.TestCase):
 
         Verified live: MINIMAL is a 400 on 3.1 Pro, 3.7 Flash, 3.8 Flash,
         gemini-flash-latest and gemini-pro-latest, accepted by 3, 3.5 and 3.6
-        Flash and every 3.x Flash-Lite; 2.5 Pro answers a budget of 0 with
-        "This model only works in thinking mode" and takes 128. Gemini 4
-        documents no MINIMAL on any line.
+        Flash and every 3.x Flash-Lite; Gemini 2.5 Flash and Flash-Lite take
+        a budget of 0. Gemini 4 documents no MINIMAL on any line.
         """
         provider = self._provider()
         levels = {
@@ -2918,8 +2913,7 @@ class TestGeminiGeneration(unittest.TestCase):
                     provider._build_thinking_config(False, model).thinking_level,
                     expected,
                 )
-        budgets = {"gemini-2.5-pro": 128, "gemini-2.5-flash": 0,
-                   "gemini-2.5-flash-lite": 0}
+        budgets = {"gemini-2.5-flash": 0, "gemini-2.5-flash-lite": 0}
         for model, expected in budgets.items():
             with self.subTest(model=model):
                 self.assertEqual(
@@ -2944,9 +2938,6 @@ class TestGeminiGeneration(unittest.TestCase):
         self.assertEqual(
             provider._build_thinking_config(True, "gemini-flash-latest").thinking_level, "HIGH"
         )
-        self.assertEqual(
-            provider._build_thinking_config(True, "gemini-2.0-flash").thinking_budget, 1024
-        )
 
     def test_search_beside_function_tools_is_refused_before_gemini_3(self) -> None:
         """Gemini 2.5 refuses the pair with or without the server-side
@@ -2954,7 +2945,7 @@ class TestGeminiGeneration(unittest.TestCase):
         from unified_ai_client.exceptions import UnsupportedOperationError
 
         provider = self._provider()
-        for model in ("gemini-2.5-flash", "gemini-2.5-pro"):
+        for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
             with self.subTest(model=model):
                 request = AiRequest(provider="google", model=model, prompt="hi",
                                     tools=[self._tool()], web_search=True)

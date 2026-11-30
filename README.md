@@ -120,7 +120,7 @@ chat_history = [
 
 response = call_ai(
     provider="google",
-    model="gemini-2.5-pro",
+    model="gemini-3.8-flash",
     prompt="Explain quantum computing in one sentence as JSON.",
     messages=chat_history,
     temperature=0.2,
@@ -141,7 +141,7 @@ encoding and upload, choosing the native mechanism each provider offers:
 ```python
 response = call_ai(
     provider="google",
-    model="gemini-2.5-pro",
+    model="gemini-3.8-flash",
     prompt="Summarize the attached report.",
     file_path=["report.pdf", "notes.md"],
 )
@@ -157,7 +157,7 @@ refusal beats a guess, is in [docs/multimodal.md](docs/multimodal.md).
 ```python
 response = call_ai(
     provider="google",
-    model="gemini-2.5-pro",
+    model="gemini-3.8-flash",
     prompt="What is the best sorting algorithm and why?",
     thinking=True,
 )
@@ -204,7 +204,7 @@ runs first.
 ```python
 from unified_ai_client import configure_provider, warm_up, unload_model
 
-warm_up("google", "gemini-2.5-flash", file_paths=["paper.pdf"])
+warm_up("google", "gemini-3.8-flash", file_paths=["paper.pdf"])
 configure_provider("ollama", keep_alive=-1)      # every request keeps it resident
 warm_up("ollama", "gemma4:12b")                  # load it into VRAM now
 unload_model("ollama", "gemma4:12b")             # release it

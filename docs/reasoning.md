@@ -5,7 +5,7 @@
 ```python
 response = call_ai(
     provider="google",
-    model="gemini-2.5-pro",
+    model="gemini-3.8-flash",
     prompt="What is the best sorting algorithm and why?",
     thinking=True,
 )
@@ -33,11 +33,11 @@ keyed by model family, and a model name it does not know gets `none` for `False`
 
 | Provider | `True` | `False` | `"default"` |
 |---|---|---|---|
-| `google` | `thinking_level: HIGH` on Gemini 3 and later and on the `-latest` aliases, `thinking_budget: 24576` on 2.5 | the line's floor: `MINIMAL` on 3, 3.5 and 3.6 Flash and every 3.x Flash-Lite, `LOW` on Pro, 3.7 Flash and later, and Gemini 4; budget `0` on 2.5 Flash, `128` on 2.5 Pro, which cannot switch thinking off | provider default |
+| `google` | `thinking_level: HIGH` on Gemini 3 and later and on the `-latest` aliases, `thinking_budget: 24576` on 2.5 | the line's floor: `MINIMAL` on 3, 3.5 and 3.6 Flash and every 3.x Flash-Lite, `LOW` on Pro, 3.7 Flash and later, and Gemini 4; budget `0` on 2.5 Flash and Flash-Lite | provider default |
 | `anthropic` | `{"type": "adaptive"}` plus `output_config.effort: "high"` on Claude 4.6 and later, `{"type": "enabled", "budget_tokens": N}` below | `{"type": "disabled"}` on 4.6 and later; `between_tools` on Sonnet 5.5; on Opus 5.5, Fable and Mythos, which cannot switch thinking off, `adaptive` with `effort: "low"`; below 4.6 the field is omitted, which is already off | the field is omitted below Claude 5; from Claude 5 on, which thinks by default, `{"type": "adaptive"}` is sent only to ask for the trace |
-| `openai` | `reasoning_effort: "high"` | `none` on GPT-5.1 and later, `minimal` on GPT-5, `low` on the o-series and GPT-6 | field omitted |
+| `openai` | `reasoning_effort: "high"` | `none` on GPT-5.1 and later, `low` on GPT-6 | field omitted |
 | `mistral` | `reasoning_effort: "high"` | `low` on Large 4, `none` elsewhere | field omitted |
-| `xai` | `xhigh` on Grok 4.6 and 4.7 (default `high`), `high` elsewhere | `none` on Grok 4.3, `low` on 4.5 to 4.7 and Grok 3 Mini, which cannot switch reasoning off | field omitted |
+| `xai` | `xhigh` on Grok 4.5 to 4.7 (default `high`), `high` elsewhere | `none` on Grok 4.3, `low` on 4.5 to 4.7 and Grok 3 Mini, which cannot switch reasoning off | field omitted |
 | `groq` | `high` on GPT-OSS, `default` on Qwen, which has no other "on" value | `low` on GPT-OSS, `none` on Qwen | field omitted |
 | `cohere` | `reasoning_effort: "high"` | `reasoning_effort: "none"` | field omitted |
 | `ollama` | `think: true`, on `/api/chat` and on `/api/generate` alike | `think: false` | field omitted (a thinking model thinks, and the trace still arrives) |
@@ -71,7 +71,7 @@ as Anthropic's `output_config.effort`, the intermediate `reasoning_effort` level
 mapping above:
 
 ```python
-call_ai(provider="openai", model="o3", prompt="...", thinking=True,
+call_ai(provider="openai", model="gpt-6.1-sol", prompt="...", thinking=True,
         extra_options={"reasoning_effort": "medium"})   # wins over "high"
 
 call_ai(provider="ollama", model="gpt-oss:20b", prompt="...",

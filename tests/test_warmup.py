@@ -844,7 +844,7 @@ class TestWarmUpLive(RequiresCredential, unittest.TestCase):
 
         tmp = _make_text_file("Warm-up upload test.")
         try:
-            result = warm_up("google", "gemini-2.5-flash", tmp)
+            result = warm_up("google", "gemini-3.8-flash", tmp)
             self.assertIs(result, True)
             from unified_ai_client.providers import google as google_mod
             self.assertIn(

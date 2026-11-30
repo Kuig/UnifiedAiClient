@@ -20,7 +20,7 @@ response = call_ai(
 # Multiple files (image + text document)
 response = call_ai(
     provider="google",
-    model="gemini-2.5-pro",
+    model="gemini-3.8-flash",
     prompt="Summarize the attached report.",
     file_path=["report.pdf", "notes.md"],
 )
@@ -32,7 +32,7 @@ a conversation, add a `"files"` key to that entry of `messages`:
 ```python
 response = call_ai(
     provider="google",
-    model="gemini-2.5-pro",
+    model="gemini-3.8-flash",
     prompt="And what changed in the second one?",
     messages=[
         {"role": "user", "content": "What is in this chart?", "files": ["q1.png"]},
