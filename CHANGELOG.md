@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `call_ai(code_execution=True)` lets the model run code in its provider's own sandbox,
+  within the same call. The code, its output and the files it produced (charts, say)
+  come back in `AiResponse.code_execution`, a `CodeExecution` holding `CodeRun` and
+  `CodeFile` entries, all exported. Supported on `google` (the `code_execution` tool,
+  verified live), `anthropic` (the `code_execution_20260521` server tool, verified
+  offline only; files are downloaded from the Files API in the same call, and the
+  container is reused through the history) and `script` (a new `code_execution` payload
+  field and an optional `code_execution` reply object). Refused before sending on every
+  other provider, for a non-bool value, together with `tool_choice="none"`, and beside
+  `tools` on Gemini 2.x, which answers that pair with a 400. See
+  [docs/code-execution.md](docs/code-execution.md).
+- `BaseProvider.SUPPORTS_CODE_EXECUTION` says which providers honour it.
+
+### Changed
+
+- On `anthropic`, the `data` of `AiResponse.message["provider_state"]` is now
+  `{"content": [...], "container": id}` instead of the bare list of content blocks, so a
+  history carries the code execution container along. The state stays opaque, and a
+  history saved by an earlier version, with the list, still replays.
+
+### Fixed
+
+- `google` counts in `input_tokens` the intermediate turns of a built-in tool (the code
+  and its results, the search results), which Google bills as input and reports apart
+  from the prompt. A code execution call measured live reported 120 input tokens out of
+  621 billed.
+
 ## [0.9.2] - 2026-11-26
 
 ### Fixed

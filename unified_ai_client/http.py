@@ -232,3 +232,34 @@ def get_json(
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         _raise_for_http_error(exc, url)
+
+
+def get_bytes(
+    url: str,
+    timeout: int,
+    headers: dict[str, str] | None = None,
+) -> tuple[bytes, str | None]:
+    """GET a URL and return the raw body, for a file download.
+
+    Args:
+        url: Absolute URL to fetch.
+        timeout: Seconds to wait for the response.
+        headers: Extra headers, typically authentication.
+
+    Returns:
+        The body and the media type the server declared, without parameters,
+        or None when it declared none.
+
+    Raises:
+        NonRetryableHttpError: On a 4xx other than 408/409/425/429, or a 501.
+        ProviderHttpError: On any other HTTP error response.
+        urllib.error.URLError: On a connection failure.
+    """
+    req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            content_type = resp.headers.get("Content-Type")
+            media_type = content_type.split(";")[0].strip() if content_type else None
+            return resp.read(), media_type or None
+    except urllib.error.HTTPError as exc:
+        _raise_for_http_error(exc, url)

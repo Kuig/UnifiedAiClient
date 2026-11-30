@@ -136,6 +136,67 @@ class Grounding:
 
 
 @dataclass
+class CodeRun:
+    """One piece of code the provider ran in its sandbox, as in ``CodeExecution.runs``.
+
+    Attributes:
+        language: ``"python"`` on ``google``; ``"bash"`` or ``"text_editor"``
+            on ``anthropic``, whose sandbox runs shell commands and edits files.
+        code: The code or command that ran. For a ``"text_editor"`` operation,
+            its input (command, path, text) as a JSON string.
+        output: What it printed, stdout on ``anthropic``. Empty when it
+            printed nothing.
+        error: Its stderr, or the provider's error code when the sandbox
+            itself failed (``"unavailable"``, say). Empty otherwise.
+        status: ``"ok"``; ``"error"`` for a failure or a non-zero exit code;
+            ``"timeout"`` when the sandbox's time limit stopped it;
+            ``"pending"`` when the run was requested but its result has not
+            arrived yet, which on ``anthropic`` happens when the same turn also
+            calls one of your tools: the result comes with the next call.
+    """
+    language: str
+    code: str
+    output: str = ""
+    error: str = ""
+    status: str = "ok"
+
+
+@dataclass
+class CodeFile:
+    """A file the sandboxed code produced, as in ``CodeExecution.files``.
+
+    Attributes:
+        name: The file name the provider gave it, or ``None``.
+        mime_type: Its media type, such as ``"image/png"``, or ``None``.
+        data: Its bytes. ``None`` only when downloading it failed, which is
+            logged as a warning; ``file_id`` then still names it.
+        file_id: The provider's id for the file on ``anthropic``, where it is
+            downloaded from the Files API. ``None`` on ``google``, which
+            returns the bytes inline.
+    """
+    name: str | None
+    mime_type: str | None
+    data: bytes | None
+    file_id: str | None = None
+
+
+@dataclass
+class CodeExecution:
+    """What a code-execution call ran and produced, as in ``AiResponse.code_execution``.
+
+    Attributes:
+        runs: The code the model ran, in order.
+        files: The files the code produced, such as charts, in order.
+        container_id: On ``anthropic``, the sandbox container the code ran in.
+            A later call whose ``messages`` hold this turn reuses it, so files
+            written there stay available. ``None`` elsewhere.
+    """
+    runs: list[CodeRun] = field(default_factory=list)
+    files: list[CodeFile] = field(default_factory=list)
+    container_id: str | None = None
+
+
+@dataclass
 class AiResponse:
     """Standardized response from any AI provider.
 
@@ -170,6 +231,10 @@ class AiResponse:
         grounding: The searches and sources when the call asked for
             ``web_search``, ``None`` otherwise. An empty ``Grounding`` means the
             search was available and the model answered without it.
+        code_execution: The code the provider ran and the files it produced
+            when the call asked for ``code_execution``, ``None`` otherwise. An
+            empty ``CodeExecution`` means the model answered without running
+            any.
     """
     text: str
     input_tokens: int = 0
@@ -181,6 +246,7 @@ class AiResponse:
     message: dict[str, Any] | None = None
     logprobs: list[TokenLogprob] | None = None
     grounding: Grounding | None = None
+    code_execution: CodeExecution | None = None
 
 
 @dataclass(frozen=True)
@@ -290,6 +356,8 @@ class AiRequest:
             Already validated by ``call_ai()``.
         web_search: Whether the model may search the web and ground its answer
             on what it finds. Already validated by ``call_ai()``.
+        code_execution: Whether the model may run code in the provider's
+            sandbox. Already validated by ``call_ai()``.
         tool_choice: ``"auto"`` lets the model decide whether to call one of
             ``tools``; ``"none"`` forbids it. Already validated by
             ``call_ai()``, which also leaves ``tools`` out for a provider
@@ -315,6 +383,7 @@ class AiRequest:
     extra_options: dict | None = None
     logprobs: int | None = None
     web_search: bool = False
+    code_execution: bool = False
     tool_choice: str = "auto"
 
 

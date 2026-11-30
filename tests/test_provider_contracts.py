@@ -3916,7 +3916,7 @@ class TestWebSearch(ProviderRegistryIsolation):
         ))
         # The whole content, encrypted results included, is kept for replay.
         self.assertEqual(
-            response.message["provider_state"]["data"],
+            response.message["provider_state"]["data"]["content"],
             self._ANTHROPIC_SEARCH_REPLY["content"],
         )
 
@@ -3957,7 +3957,7 @@ class TestWebSearch(ProviderRegistryIsolation):
         self.assertEqual(response.grounding.queries, ["q1", "latest release"])
         self.assertEqual((response.input_tokens, response.output_tokens), (20, 8))
         self.assertEqual(
-            response.message["provider_state"]["data"],
+            response.message["provider_state"]["data"]["content"],
             first["content"] + second["content"],
         )
 
@@ -4129,6 +4129,412 @@ class TestWebSearch(ProviderRegistryIsolation):
                 self.assertLogs("unified_ai_client.providers.script", "WARNING"):
             response = ScriptProvider(ProviderConfig()).call(request)
         self.assertEqual(response.grounding, Grounding())
+
+
+class TestCodeExecutionSupportMatrix(unittest.TestCase):
+    """Which providers honour code_execution, against an explicit table.
+
+    True only where the endpoint the adapter already speaks runs code in a
+    sandbox a request can switch on: Google's code_execution tool, Anthropic's
+    code execution server tool, and the script, which receives the flag.
+    OpenAI's and xAI's code interpreters live on the Responses API, Mistral's
+    on its Agents API, and the local servers have no sandbox.
+    """
+
+    _SUPPORTS_CODE_EXECUTION = {
+        "google": True, "anthropic": True, "script": True,
+        "openai": False, "mistral": False, "cohere": False, "meta": False,
+        "groq": False, "xai": False, "ollama": False, "lmstudio": False,
+        "llamacpp": False,
+    }
+
+    def test_table_covers_every_registered_provider(self) -> None:
+        self.assertEqual(set(self._SUPPORTS_CODE_EXECUTION), set(_PROVIDER_CLASSES))
+
+    def test_declared_support_matches_the_table(self) -> None:
+        for name, expected in self._SUPPORTS_CODE_EXECUTION.items():
+            with self.subTest(provider=name):
+                self.assertIs(
+                    _provider_class_by_name(name).SUPPORTS_CODE_EXECUTION, expected
+                )
+
+
+class TestCodeExecution(ProviderRegistryIsolation):
+    """call_ai(code_execution=True) on the wire and back, per adapter."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unified_ai_client.models import ToolDefinition
+
+        self._tool = ToolDefinition(
+            name="lookup", description="Look something up",
+            parameters={"type": "object", "properties": {}},
+        )
+
+    def _anthropic_call(self, replies: list[dict], **request_kwargs):
+        """Run one Anthropic call against patched transport, no file downloads."""
+        from unified_ai_client.providers.anthropic import AnthropicProvider
+
+        provider = AnthropicProvider(ProviderConfig(), api_key="k")
+        payloads: list[dict] = []
+        pending = list(replies)
+
+        def fake_post(payload, timeout):
+            payloads.append(json.loads(json.dumps(payload)))
+            return pending.pop(0)
+
+        fields = {"provider": "anthropic", "model": "claude-opus-5-5", "prompt": "hi",
+                  "timeout": 10, "code_execution": True}
+        fields.update(request_kwargs)
+        with patch.object(provider, "_post", side_effect=fake_post):
+            response = provider.call(AiRequest(**fields))
+        return payloads, response
+
+    # -- refusals -----------------------------------------------------------
+
+    def test_an_unsupported_provider_is_refused_before_sending(self) -> None:
+        from unified_ai_client import call_ai
+        from unified_ai_client.exceptions import UnsupportedOperationError
+
+        for name in ("openai", "ollama", "xai"):
+            cls = _provider_class_by_name(name)
+            with self.subTest(provider=name), \
+                    patch.object(cls, "_post") as post, \
+                    self.assertRaises(UnsupportedOperationError):
+                call_ai(provider=name, model="m", prompt="hi",
+                        code_execution=True, max_retries=0)
+            post.assert_not_called()
+
+    def test_a_value_that_is_not_a_bool_is_refused(self) -> None:
+        from unified_ai_client import call_ai
+        from unified_ai_client.providers.anthropic import AnthropicProvider
+
+        for value in ("yes", 1, None):
+            with self.subTest(code_execution=value), \
+                    patch.object(AnthropicProvider, "_post") as post, \
+                    self.assertRaises(ValueError):
+                call_ai(provider="anthropic", model="claude-opus-5-5", prompt="hi",
+                        code_execution=value, max_retries=0)
+            post.assert_not_called()
+
+    def test_tool_choice_none_is_refused_beside_it(self) -> None:
+        """On Anthropic tool_choice none also blocks the server's own tools."""
+        from unified_ai_client import call_ai
+        from unified_ai_client.providers.anthropic import AnthropicProvider
+
+        with patch.object(AnthropicProvider, "_post") as post, \
+                self.assertRaises(ValueError):
+            call_ai(provider="anthropic", model="claude-opus-5-5", prompt="hi",
+                    code_execution=True, tool_choice="none", max_retries=0)
+        post.assert_not_called()
+
+    def test_nothing_is_sent_or_returned_by_default(self) -> None:
+        reply = {"content": [{"type": "text", "text": "Hi"}], "usage": {}}
+        payloads, response = self._anthropic_call([reply], code_execution=False)
+        self.assertNotIn("tools", payloads[0])
+        self.assertNotIn("container", payloads[0])
+        self.assertIsNone(response.code_execution)
+
+    # -- anthropic ----------------------------------------------------------
+
+    _ANTHROPIC_RUN_REPLY = {
+        "content": [
+            {"type": "server_tool_use", "id": "srv_1", "name": "text_editor_code_execution",
+             "input": {"command": "create", "path": "plot.py", "file_text": "print(1)"}},
+            {"type": "text_editor_code_execution_tool_result", "tool_use_id": "srv_1",
+             "content": {"type": "text_editor_code_execution_create_result",
+                         "is_file_update": False}},
+            {"type": "server_tool_use", "id": "srv_2", "name": "bash_code_execution",
+             "input": {"command": "python plot.py"}},
+            {"type": "bash_code_execution_tool_result", "tool_use_id": "srv_2",
+             "content": {"type": "bash_code_execution_result", "stdout": "1\n",
+                         "stderr": "", "return_code": 0,
+                         "content": [{"type": "bash_code_execution_output",
+                                      "file_id": "file_1"}]}},
+            {"type": "server_tool_use", "id": "srv_3", "name": "bash_code_execution",
+             "input": {"command": "false"}},
+            {"type": "bash_code_execution_tool_result", "tool_use_id": "srv_3",
+             "content": {"type": "bash_code_execution_result", "stdout": "",
+                         "stderr": "boom", "return_code": 1, "content": []}},
+            {"type": "server_tool_use", "id": "srv_4", "name": "bash_code_execution",
+             "input": {"command": "sleep 999"}},
+            {"type": "bash_code_execution_tool_result", "tool_use_id": "srv_4",
+             "content": {"type": "bash_code_execution_tool_result_error",
+                         "error_code": "execution_time_exceeded"}},
+            {"type": "text", "text": "Done."},
+        ],
+        "container": {"id": "cont_1", "expires_at": "2026-12-01T00:00:00Z"},
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+    def test_anthropic_adds_the_tool_once(self) -> None:
+        reply = {"content": [{"type": "text", "text": "Hi"}], "usage": {}}
+        payloads, _ = self._anthropic_call([reply], tools=[self._tool])
+        self.assertEqual(
+            [t.get("type", t.get("name")) for t in payloads[0]["tools"]],
+            ["lookup", "code_execution_20260521"],
+        )
+        own = {"type": "code_execution_20250825", "name": "code_execution"}
+        payloads, _ = self._anthropic_call([reply], extra_options={"tools": [own]})
+        self.assertEqual(payloads[0]["tools"], [own])
+
+    def test_anthropic_reads_runs_status_and_files(self) -> None:
+        from unified_ai_client.models import CodeFile, CodeRun
+        from unified_ai_client.providers import anthropic as anthropic_module
+
+        with patch.object(anthropic_module, "get_json",
+                          return_value={"filename": "plot.png", "mime_type": "image/png"}) \
+                as meta, \
+                patch.object(anthropic_module, "get_bytes",
+                             return_value=(b"PNG", "image/png")) as download:
+            _, response = self._anthropic_call([self._ANTHROPIC_RUN_REPLY])
+        self.assertEqual(response.text, "Done.")
+        runs = response.code_execution.runs
+        self.assertEqual(runs[0].language, "text_editor")
+        self.assertEqual(json.loads(runs[0].code)["path"], "plot.py")
+        self.assertEqual(runs[1], CodeRun(language="bash", code="python plot.py",
+                                          output="1\n", status="ok"))
+        self.assertEqual((runs[2].status, runs[2].error), ("error", "boom"))
+        self.assertEqual((runs[3].status, runs[3].error),
+                         ("timeout", "execution_time_exceeded"))
+        self.assertEqual(response.code_execution.files, [
+            CodeFile(name="plot.png", mime_type="image/png", data=b"PNG", file_id="file_1"),
+        ])
+        self.assertEqual(response.code_execution.container_id, "cont_1")
+        self.assertTrue(meta.call_args.args[0].endswith("/v1/files/file_1"))
+        self.assertTrue(download.call_args.args[0].endswith("/v1/files/file_1/content"))
+        headers = download.call_args.args[2]
+        self.assertEqual(headers["anthropic-beta"], "files-api-2025-04-14")
+        # The container travels beside the blocks, and the message stays storable.
+        self.assertEqual(response.message["provider_state"]["data"]["container"], "cont_1")
+        json.dumps(response.message)
+
+    def test_anthropic_keeps_a_file_whose_download_failed(self) -> None:
+        from unified_ai_client.models import CodeFile
+        from unified_ai_client.providers import anthropic as anthropic_module
+
+        with patch.object(anthropic_module, "get_json",
+                          side_effect=urllib.error.URLError("down")), \
+                self.assertLogs("unified_ai_client.providers.anthropic", "WARNING") as cm:
+            _, response = self._anthropic_call([self._ANTHROPIC_RUN_REPLY])
+        self.assertEqual(response.code_execution.files, [
+            CodeFile(name=None, mime_type=None, data=None, file_id="file_1"),
+        ])
+        self.assertTrue(any("file_1" in line for line in cm.output))
+
+    def test_anthropic_reports_a_run_left_pending_by_a_client_tool_call(self) -> None:
+        reply = {
+            "content": [
+                {"type": "server_tool_use", "id": "srv_1", "name": "bash_code_execution",
+                 "input": {"command": "ls"}},
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+            ],
+            "container": {"id": "cont_1"},
+            "stop_reason": "tool_use",
+            "usage": {},
+        }
+        _, response = self._anthropic_call([reply], tools=[self._tool])
+        self.assertEqual([r.status for r in response.code_execution.runs], ["pending"])
+        self.assertEqual([c.name for c in response.tool_calls], ["lookup"])
+
+    def test_anthropic_reuses_the_container_from_the_history(self) -> None:
+        reply = {"content": [{"type": "text", "text": "Hi"}], "usage": {}}
+        old_turn = {"role": "assistant", "content": "a", "provider_state": {
+            "provider": "anthropic",
+            "data": {"content": [{"type": "text", "text": "a"}], "container": "cont_old"}}}
+        new_turn = {"role": "assistant", "content": "b", "provider_state": {
+            "provider": "anthropic",
+            "data": {"content": [{"type": "text", "text": "b"}], "container": "cont_new"}}}
+        foreign = {"role": "assistant", "content": "c", "provider_state": {
+            "provider": "google", "data": {"container": "cont_foreign"}}}
+        history = [{"role": "user", "content": "1"}, old_turn,
+                   {"role": "user", "content": "2"}, new_turn,
+                   {"role": "user", "content": "3"}, foreign]
+        payloads, _ = self._anthropic_call([reply], messages=history)
+        self.assertEqual(payloads[0]["container"], "cont_new")
+        self.assertEqual(payloads[0]["messages"][1],
+                         {"role": "assistant", "content": [{"type": "text", "text": "a"}]})
+
+        payloads, _ = self._anthropic_call([reply], messages=history,
+                                           extra_options={"container": "cont_mine"})
+        self.assertEqual(payloads[0]["container"], "cont_mine")
+
+        payloads, _ = self._anthropic_call([reply], messages=history,
+                                           code_execution=False)
+        self.assertNotIn("container", payloads[0])
+
+    def test_anthropic_still_replays_the_list_shaped_state(self) -> None:
+        """The provider_state data of a history saved before 0.10.0 is the list."""
+        reply = {"content": [{"type": "text", "text": "Hi"}], "usage": {}}
+        blocks = [{"type": "thinking", "thinking": "t", "signature": "s"},
+                  {"type": "text", "text": "a"}]
+        history = [{"role": "user", "content": "1"},
+                   {"role": "assistant", "content": "a",
+                    "provider_state": {"provider": "anthropic", "data": blocks}}]
+        payloads, _ = self._anthropic_call([reply], messages=history, code_execution=False)
+        self.assertEqual(payloads[0]["messages"][1], {"role": "assistant", "content": blocks})
+
+    def test_anthropic_resumes_a_paused_turn_in_the_same_container(self) -> None:
+        first = {
+            "content": [{"type": "server_tool_use", "id": "srv_1",
+                         "name": "bash_code_execution", "input": {"command": "ls"}}],
+            "container": {"id": "cont_1"},
+            "stop_reason": "pause_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 3},
+        }
+        second = {
+            "content": [
+                {"type": "bash_code_execution_tool_result", "tool_use_id": "srv_1",
+                 "content": {"type": "bash_code_execution_result", "stdout": "a.txt\n",
+                             "stderr": "", "return_code": 0, "content": []}},
+                {"type": "text", "text": "One file."},
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 4},
+        }
+        payloads, response = self._anthropic_call([first, second])
+        self.assertNotIn("container", payloads[0])
+        self.assertEqual(payloads[1]["container"], "cont_1")
+        self.assertEqual(response.code_execution.runs[0].output, "a.txt\n")
+        self.assertEqual(response.code_execution.container_id, "cont_1")
+
+    def test_anthropic_warns_when_the_sandbox_is_unavailable(self) -> None:
+        reply = {
+            "content": [
+                {"type": "server_tool_use", "id": "srv_1", "name": "bash_code_execution",
+                 "input": {"command": "ls"}},
+                {"type": "bash_code_execution_tool_result", "tool_use_id": "srv_1",
+                 "content": {"type": "bash_code_execution_tool_result_error",
+                             "error_code": "unavailable"}},
+                {"type": "text", "text": "I could not run it."},
+            ],
+            "usage": {},
+        }
+        with self.assertLogs("unified_ai_client.providers.anthropic", "WARNING"):
+            _, response = self._anthropic_call([reply])
+        run = response.code_execution.runs[0]
+        self.assertEqual((run.status, run.error), ("error", "unavailable"))
+
+    # -- google -------------------------------------------------------------
+
+    def _google(self):
+        from unified_ai_client.providers.google import GoogleProvider
+
+        return GoogleProvider(ProviderConfig(), api_key="fake-key")
+
+    def test_google_adds_a_code_execution_tool(self) -> None:
+        provider = self._google()
+        request = AiRequest(provider="google", model="gemini-3.5-flash", prompt="hi",
+                            code_execution=True)
+        config = provider._build_config(request, {})
+        self.assertEqual(len(config.tools), 1)
+        self.assertIsNotNone(config.tools[0].code_execution)
+        self.assertIsNone(config.tool_config)
+
+        request.tools = [self._tool]
+        config = provider._build_config(request, {})
+        self.assertEqual(config.tools[0].function_declarations[0].name, "lookup")
+        self.assertIsNotNone(config.tools[1].code_execution)
+        # "Please enable tool_config.include_server_side_tool_invocations"
+        # without it on gemini-3.5-flash (verified live).
+        self.assertIs(config.tool_config.include_server_side_tool_invocations, True)
+
+    def test_google_refuses_it_beside_function_tools_on_gemini_2(self) -> None:
+        """Verified live on gemini-2.5-flash: a 400 with or without the
+        server-side invocations."""
+        from unified_ai_client.exceptions import UnsupportedOperationError
+
+        request = AiRequest(provider="google", model="gemini-2.5-flash", prompt="hi",
+                            tools=[self._tool], code_execution=True)
+        with self.assertRaises(UnsupportedOperationError) as cm:
+            self._google()._build_config(request, {})
+        self.assertIn("code_execution", str(cm.exception))
+
+    def test_google_reads_code_results_and_charts(self) -> None:
+        """The shapes seen live on gemini-3.5-flash: runs paired by id, no
+        output when nothing printed, the chart named by display_name."""
+        from google.genai import types
+        from unified_ai_client.models import CodeFile, CodeRun
+
+        response = types.GenerateContentResponse.model_validate({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"executable_code": {"id": "c1", "language": "PYTHON",
+                                     "code": "print(6*7)"}},
+                {"code_execution_result": {"id": "c1", "outcome": "OUTCOME_OK",
+                                           "output": "42\n"}},
+                {"executable_code": {"id": "c2", "language": "PYTHON", "code": "plot()"}},
+                {"code_execution_result": {"id": "c2", "outcome": "OUTCOME_OK"}},
+                {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(
+                    b"PNG").decode(), "display_name": "output_1.png"}},
+                {"executable_code": {"id": "c3", "language": "PYTHON", "code": "1/0"}},
+                {"code_execution_result": {"id": "c3", "outcome": "OUTCOME_FAILED",
+                                           "output": "ZeroDivisionError"}},
+                {"text": "The answer is 42."},
+            ]}}],
+            "usage_metadata": {"prompt_token_count": 120, "candidates_token_count": 30,
+                               "tool_use_prompt_token_count": 500},
+        })
+        request = AiRequest(provider="google", model="gemini-3.5-flash", prompt="hi",
+                            code_execution=True)
+        result = self._google()._parse_response(response, request)
+        self.assertEqual(result.text, "The answer is 42.")
+        self.assertEqual(result.code_execution.runs, [
+            CodeRun(language="python", code="print(6*7)", output="42\n"),
+            CodeRun(language="python", code="plot()"),
+            CodeRun(language="python", code="1/0", error="ZeroDivisionError",
+                    status="error"),
+        ])
+        self.assertEqual(result.code_execution.files, [
+            CodeFile(name="output_1.png", mime_type="image/png", data=b"PNG"),
+        ])
+        # The intermediate turns are billed as input (seen live: 120 + 501).
+        self.assertEqual(result.input_tokens, 620)
+
+        request.code_execution = False
+        self.assertIsNone(self._google()._parse_response(response, request).code_execution)
+
+    # -- script -------------------------------------------------------------
+
+    def test_the_script_receives_the_flag_and_returns_runs_and_files(self) -> None:
+        from unified_ai_client.models import CodeExecution, CodeFile, CodeRun
+        from unified_ai_client.providers import script as script_module
+        from unified_ai_client.providers.script import ScriptProvider
+
+        captured: dict = {}
+
+        def fake_run(cmd, payload, timeout):
+            captured.update(payload)
+            return {"text": "Hi", "code_execution": {
+                "runs": [{"language": "python", "code": "print(1)", "output": "1\n"}],
+                "files": [{"name": "a.png", "mime_type": "image/png",
+                           "data_base64": base64.b64encode(b"PNG").decode()},
+                          {"name": "bad.bin", "data_base64": "not base64!"}],
+            }}
+
+        request = AiRequest(provider="script", model="s.py", prompt="hi", timeout=10,
+                            code_execution=True)
+        with patch.object(script_module, "_run_script", side_effect=fake_run), \
+                self.assertLogs("unified_ai_client.providers.script", "WARNING"):
+            response = ScriptProvider(ProviderConfig()).call(request)
+        self.assertIs(captured["code_execution"], True)
+        self.assertEqual(response.code_execution, CodeExecution(
+            runs=[CodeRun(language="python", code="print(1)", output="1\n")],
+            files=[CodeFile(name="a.png", mime_type="image/png", data=b"PNG"),
+                   CodeFile(name="bad.bin", mime_type=None, data=None)],
+        ))
+
+    def test_a_script_that_reports_nothing_gets_a_warning(self) -> None:
+        from unified_ai_client.models import CodeExecution
+        from unified_ai_client.providers import script as script_module
+        from unified_ai_client.providers.script import ScriptProvider
+
+        request = AiRequest(provider="script", model="s.py", prompt="hi", timeout=10,
+                            code_execution=True)
+        with patch.object(script_module, "_run_script", return_value={"text": "Hi"}), \
+                self.assertLogs("unified_ai_client.providers.script", "WARNING"):
+            response = ScriptProvider(ProviderConfig()).call(request)
+        self.assertEqual(response.code_execution, CodeExecution())
 
 
 class TestToolChoiceSupportMatrix(unittest.TestCase):

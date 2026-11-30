@@ -48,6 +48,7 @@ def call_ai(
     tool_results: list[ToolResult] | None = None,
     logprobs: int | None = None,
     web_search: bool = False,
+    code_execution: bool = False,
     tool_choice: str = "auto",
 ) -> AiResponse:
     """Main routing function for all unified AI text generation requests.
@@ -109,6 +110,10 @@ def call_ai(
             provider's own search tool and ground its answer on the results.
             The searches and sources come back in ``AiResponse.grounding``.
             Searches are billed by the provider on top of tokens.
+        code_execution: ``True`` lets the model write code and run it in the
+            provider's own sandbox, within this same call. The code, its
+            output and any files it produced come back in
+            ``AiResponse.code_execution``. Nothing runs on this machine.
         tool_choice: ``"auto"`` (the default) lets the model decide whether
             to call one of ``tools``. ``"none"`` forbids tool calls while the
             history keeps its earlier calls and results, for a final text-only
@@ -122,11 +127,13 @@ def call_ai(
 
     Raises:
         ValueError: If ``logprobs`` is not an integer from 0 to 20,
-            ``web_search`` is not a bool, ``tool_choice`` is neither
-            ``"auto"`` nor ``"none"``, or ``tool_choice="none"`` is combined
-            with ``web_search=True``.
-        UnsupportedOperationError: If ``logprobs`` or ``web_search`` is set and
-            the provider cannot honour it. Raised before anything is sent.
+            ``web_search`` or ``code_execution`` is not a bool,
+            ``tool_choice`` is neither ``"auto"`` nor ``"none"``, or
+            ``tool_choice="none"`` is combined with ``web_search=True`` or
+            ``code_execution=True``.
+        UnsupportedOperationError: If ``logprobs``, ``web_search`` or
+            ``code_execution`` is set and the provider cannot honour it.
+            Raised before anything is sent.
     """
     _register_cleanup()
 
@@ -138,7 +145,8 @@ def call_ai(
     prov = get_provider(provider)
     _check_logprobs(prov, logprobs)
     _check_web_search(prov, web_search)
-    _check_tool_choice(tool_choice, web_search)
+    _check_code_execution(prov, code_execution)
+    _check_tool_choice(tool_choice, web_search, code_execution)
     if tool_choice == "none" and tools and not getattr(prov, "TOOL_CHOICE_FIELD", False):
         # Nothing to forbid on the wire, so nothing to call: the definitions
         # are the one thing the model needs to make a call at all.
@@ -175,6 +183,7 @@ def call_ai(
         tool_results=tool_results,
         logprobs=logprobs,
         web_search=web_search,
+        code_execution=code_execution,
         tool_choice=tool_choice,
     )
 
@@ -242,6 +251,26 @@ def _check_web_search(prov: Any, web_search: bool) -> None:
         )
 
 
+def _check_code_execution(prov: Any, code_execution: bool) -> None:
+    """Refuse a ``code_execution`` request that cannot be honoured, before sending it.
+
+    Without a sandbox the model would still answer, working the result out in
+    its head, and nothing in the response would say that no code ever ran.
+
+    Raises:
+        ValueError: If ``code_execution`` is not a bool.
+        UnsupportedOperationError: If the provider runs no code this library
+            can reach.
+    """
+    if not isinstance(code_execution, bool):
+        raise ValueError(f"code_execution takes True or False, not {code_execution!r}.")
+    if code_execution and not getattr(prov, "SUPPORTS_CODE_EXECUTION", False):
+        raise UnsupportedOperationError(
+            f"Provider '{prov.provider_name}' offers no code execution this library "
+            "can reach. Leave code_execution unset, or use a provider that has one."
+        )
+
+
 _TOOL_CHOICES: tuple[str, ...] = ("auto", "none")
 """The ``tool_choice`` values every provider can honour.
 
@@ -251,28 +280,33 @@ Mistral spells it ``"any"``.
 """
 
 
-def _check_tool_choice(tool_choice: str, web_search: bool) -> None:
+def _check_tool_choice(
+    tool_choice: str, web_search: bool, code_execution: bool = False
+) -> None:
     """Refuse a ``tool_choice`` that cannot be honoured, before sending it.
 
-    ``"none"`` beside ``web_search=True`` is refused on every provider, because
-    on Anthropic the same switch also blocks the server's search tool: the
-    search would silently never run, which is what ``web_search`` refuses
-    everywhere else.
+    ``"none"`` beside ``web_search=True`` or ``code_execution=True`` is refused
+    on every provider, because on Anthropic the same switch also blocks the
+    server's own tools: the search or the code would silently never run, which
+    is what those two levers refuse everywhere else.
 
     Raises:
         ValueError: If ``tool_choice`` is neither ``"auto"`` nor ``"none"``,
-            or is ``"none"`` with ``web_search=True``.
+            or is ``"none"`` with ``web_search=True`` or
+            ``code_execution=True``.
     """
     if not isinstance(tool_choice, str) or tool_choice not in _TOOL_CHOICES:
         raise ValueError(
             f"tool_choice takes 'auto' or 'none', not {tool_choice!r}. Forcing a "
             "tool call is not offered, since several providers refuse it."
         )
-    if tool_choice == "none" and web_search:
-        raise ValueError(
-            "tool_choice='none' cannot be combined with web_search=True: on some "
-            "providers it also blocks the search tool. Drop one of the two."
-        )
+    for name, enabled in (("web_search", web_search), ("code_execution", code_execution)):
+        if tool_choice == "none" and enabled:
+            raise ValueError(
+                f"tool_choice='none' cannot be combined with {name}=True: on some "
+                "providers it also blocks the provider's own tools. Drop one of "
+                "the two."
+            )
 
 
 def _rate_limit(prov: Any, sleep_time: int | None) -> None:

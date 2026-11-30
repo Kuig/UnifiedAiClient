@@ -123,7 +123,8 @@ The script reads **one JSON object** from stdin. The object contains the followi
 | `tool_results` | `array \| null` | ✅ Yes | List of tool execution results to inject into the conversation, or null. |
 | `logprobs` | `int \| null` | ✅ Yes | Null when no token log probabilities were asked for; otherwise how many alternatives to return per token, from 0 to 20. |
 | `web_search` | `bool` | ✅ Yes | Whether the caller let the model search the web. |
-| `tool_choice` | `string` | ✅ Yes | `"auto"`: the model may call any of `tools`. `"none"`: it must not call any, though `tools` is still sent and `messages` may hold earlier calls and results. Never `"none"` together with `web_search: true`. |
+| `code_execution` | `bool` | ✅ Yes | Whether the caller let the model run code in a sandbox. |
+| `tool_choice` | `string` | ✅ Yes | `"auto"`: the model may call any of `tools`. `"none"`: it must not call any, though `tools` is still sent and `messages` may hold earlier calls and results. Never `"none"` together with `web_search: true` or `code_execution: true`. |
 
 All fields are always present. Fields that are not applicable to a given call are sent
 as `null` or their zero/empty value (never omitted). The script must handle `null`
@@ -338,6 +339,7 @@ contain the following fields:
 | `tool_calls` | `array \| null` | ❌ No | List of tool calls requested by the script's model. Omit or set to null/empty if the model replied with text. |
 | `logprobs` | `array \| null` | ❌ No | One `{"token", "logprob", "top_logprobs": [{"token", "logprob"}]}` object per generated token, when `logprobs` was requested. Omitted, the caller receives an empty list and a warning. |
 | `grounding` | `object \| null` | ❌ No | When `web_search` was requested: `{"queries": [string], "sources": [{"url", "title"}], "search_suggestions": string \| null}`, every key optional. An empty object means the model answered without searching. Omitted, the caller receives an empty `Grounding` and a warning. |
+| `code_execution` | `object \| null` | ❌ No | When `code_execution` was requested: `{"runs": [{"language", "code", "output", "error", "status"}], "files": [{"name", "mime_type", "data_base64"}], "container_id": string \| null}`, every key optional. `status` is `"ok"` (the default), `"error"`, `"timeout"` or `"pending"`; a file whose `data_base64` does not decode reaches the caller with no data and a warning. An empty object means the model ran no code. Omitted, the caller receives an empty `CodeExecution` and a warning. |
 
 The `text` field is the only mandatory field. Scripts that do not track token usage
 or reasoning may omit those fields entirely. If tool calls are returned, `text` may
@@ -592,6 +594,9 @@ The following fields are passed for completeness but many scripts will not use t
 - `web_search`: Scripts with no way to search may ignore it; the caller is told by an
   empty `AiResponse.grounding` and a warning. A script that can search should report
   what it searched for and found in `grounding`.
+- `code_execution`: Scripts with no sandbox may ignore it; the caller is told by an
+  empty `AiResponse.code_execution` and a warning. A script that runs code should report
+  what ran and what it produced in `code_execution`.
 - `tool_choice`: Scripts without tool calling may ignore it. A script that ignores it
   behaves as `"auto"`, and any `tool_calls` it returns reach the caller as they are. A
   script that relays to an API with its own control should translate `"none"` into it,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import subprocess
@@ -12,6 +14,9 @@ from unified_ai_client.file_utils import normalize_file_paths
 from unified_ai_client.models import (
     AiRequest,
     AiResponse,
+    CodeExecution,
+    CodeFile,
+    CodeRun,
     EmbeddingRequest,
     Grounding,
     ProviderConfig,
@@ -130,6 +135,8 @@ class ScriptProvider(BaseProvider):
     SUPPORTS_LOGPROBS: bool = True
     # Passed through as a payload field: only the script knows whether it can search.
     SUPPORTS_WEB_SEARCH: bool = True
+    # The same for running code: a field, honoured or ignored by the script.
+    SUPPORTS_CODE_EXECUTION: bool = True
 
     # tool_choice travels as a payload field with the tools still in place: a
     # script relaying to an API that wants the definitions beside a tool
@@ -203,6 +210,7 @@ class ScriptProvider(BaseProvider):
             ] if request.tool_results else None,
             "logprobs": request.logprobs,
             "web_search": request.web_search,
+            "code_execution": request.code_execution,
             "tool_choice": request.tool_choice,
         }
 
@@ -228,6 +236,58 @@ class ScriptProvider(BaseProvider):
             message=self._assistant_message(data["text"], tool_calls),
             logprobs=self._collect_logprobs(request, data.get("logprobs")),
             grounding=self._script_grounding(request, data),
+            code_execution=self._script_code_execution(request, data),
+        )
+
+    def _script_code_execution(
+        self, request: AiRequest, data: dict[str, Any]
+    ) -> CodeExecution | None:
+        """Read the optional ``code_execution`` object of a script's reply.
+
+        Left out when asked for, it becomes an empty ``CodeExecution`` and a
+        warning, as a missing ``grounding`` does. A file whose ``data_base64``
+        does not decode keeps ``data=None``, with a warning.
+        """
+        if not request.code_execution:
+            return None
+        raw = data.get("code_execution")
+        if not isinstance(raw, dict):
+            _log.warning(
+                "Script '%s' was asked for code_execution and returned no "
+                "code_execution object",
+                request.model,
+            )
+            raw = {}
+        runs = [
+            CodeRun(
+                language=str(r.get("language") or ""),
+                code=str(r.get("code") or ""),
+                output=str(r.get("output") or ""),
+                error=str(r.get("error") or ""),
+                status=str(r.get("status") or "ok"),
+            )
+            for r in raw.get("runs") or [] if isinstance(r, dict)
+        ]
+        files: list[CodeFile] = []
+        for f in raw.get("files") or []:
+            if not isinstance(f, dict):
+                continue
+            payload: bytes | None = None
+            if f.get("data_base64") is not None:
+                try:
+                    payload = base64.b64decode(str(f["data_base64"]), validate=True)
+                except (binascii.Error, ValueError):
+                    _log.warning(
+                        "Script '%s' returned file '%s' with data_base64 that "
+                        "does not decode",
+                        request.model, f.get("name"),
+                    )
+            files.append(CodeFile(
+                name=f.get("name"), mime_type=f.get("mime_type"), data=payload,
+            ))
+        container = raw.get("container_id")
+        return self._build_code_execution(
+            request, runs, files, str(container) if container else None
         )
 
     def _script_grounding(

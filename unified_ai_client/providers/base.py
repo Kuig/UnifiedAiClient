@@ -16,6 +16,9 @@ if TYPE_CHECKING:
     from unified_ai_client.models import (
         AiRequest,
         AiResponse,
+        CodeExecution,
+        CodeFile,
+        CodeRun,
         EmbeddingRequest,
         Grounding,
         ModelInfo,
@@ -94,6 +97,17 @@ class BaseProvider(ABC):
     on another API (xAI and OpenAI's Responses API, Mistral's Agents API) stays
     False, and ``call_ai()`` refuses the request before sending it. Asserted
     against a hand-written table.
+    """
+
+    SUPPORTS_CODE_EXECUTION: bool = False
+    """Whether ``call_ai(code_execution=True)`` can be honoured.
+
+    True only where the endpoint this adapter already speaks to runs code in a
+    sandbox of its own that a request can switch on, the same rule as
+    ``SUPPORTS_WEB_SEARCH``: OpenAI's and xAI's code interpreters live on the
+    Responses API, Mistral's on its Agents API, so they stay False and
+    ``call_ai()`` refuses the request before sending it. Asserted against a
+    hand-written table.
     """
 
     TOOL_CHOICE_FIELD: bool = False
@@ -505,6 +519,37 @@ class BaseProvider(ABC):
                 self.provider_name, request.model,
             )
         return grounding
+
+    def _build_code_execution(
+        self,
+        request: AiRequest,
+        runs: list[CodeRun],
+        files: list[CodeFile],
+        container_id: str | None = None,
+    ) -> CodeExecution | None:
+        """Turn what an adapter found into ``AiResponse.code_execution``.
+
+        Args:
+            request: The request, read for ``code_execution`` only.
+            runs: The code that ran, in order.
+            files: The files it produced, in order.
+            container_id: The sandbox container, where the provider has one.
+
+        Returns:
+            None when the request did not ask for code execution, otherwise a
+            ``CodeExecution``, empty when the model answered without running
+            any code.
+        """
+        if not request.code_execution:
+            return None
+        from unified_ai_client.models import CodeExecution
+
+        if not runs and not files:
+            _log.debug(
+                "%s/%s answered without running any code",
+                self.provider_name, request.model,
+            )
+        return CodeExecution(runs=list(runs), files=list(files), container_id=container_id)
 
     @staticmethod
     def _estimate_reasoning_tokens(

@@ -12,10 +12,13 @@ from unified_ai_client.file_utils import (
     get_mime_type,
     normalize_file_paths,
 )
-from unified_ai_client.http import get_json, post_json
+from unified_ai_client.http import get_bytes, get_json, post_json
 from unified_ai_client.models import (
     AiRequest,
     AiResponse,
+    CodeExecution,
+    CodeFile,
+    CodeRun,
     Grounding,
     ModelInfo,
     ProviderConfig,
@@ -26,6 +29,13 @@ from unified_ai_client.providers.base import BaseProvider
 _log = logging.getLogger("unified_ai_client.providers.anthropic")
 
 _ANTHROPIC_VERSION = "2023-06-01"
+
+_FILES_API_BETA = "files-api-2025-04-14"
+"""Beta header sent on Files API requests only, to download what code produced.
+
+The Files API was a beta under this header, and an opt-in header stays valid once
+a feature leaves beta. Verified against the documentation only: no live account.
+"""
 
 
 class AnthropicProvider(BaseProvider):
@@ -57,6 +67,10 @@ class AnthropicProvider(BaseProvider):
 
     # The web_search server tool, run by Anthropic inside the same request.
     SUPPORTS_WEB_SEARCH: bool = True
+
+    # The code_execution server tool: bash and file edits in a container that a
+    # later request can reuse. Verified against the documentation only.
+    SUPPORTS_CODE_EXECUTION: bool = True
 
     # tool_choice {"type": "none"}, documented on every current model.
     TOOL_CHOICE_FIELD: bool = True
@@ -106,6 +120,17 @@ class AnthropicProvider(BaseProvider):
     # How many times a turn paused by the server-side tool loop is resumed
     # before the call is given up on.
     _MAX_PAUSE_CONTINUATIONS: int = 5
+    # The code execution server tool. Every model that has the tool accepts
+    # all three current versions, so the latest is sent to every model; it is
+    # also the one the dynamic web search tool requires (20260120 or later).
+    _CODE_EXECUTION_TOOL: str = "code_execution_20260521"
+    # The server_tool_use names of its two sub-tools, and the language each
+    # is reported under in CodeRun.
+    _CODE_SUB_TOOLS: dict[str, str] = {
+        "bash_code_execution": "bash",
+        "text_editor_code_execution": "text_editor",
+        "code_execution": "python",
+    }
 
     def __init__(self, config: ProviderConfig, api_key: str = "") -> None:
         """Initialize the Anthropic provider.
@@ -509,7 +534,11 @@ class AnthropicProvider(BaseProvider):
                 ``tool_call_id``, which is the only link to its ``tool_use``.
         """
         native = self._native_message(msg)
+        if isinstance(native, dict) and isinstance(native.get("content"), list):
+            return {"role": "assistant", "content": native["content"]}
         if isinstance(native, list):
+            # The shape provider_state had before 0.10.0, kept readable so a
+            # history saved by an earlier version still replays.
             return {"role": "assistant", "content": native}
 
         role = msg.get("role", "user")
@@ -595,7 +624,9 @@ class AnthropicProvider(BaseProvider):
         ``stop_reason: "pause_turn"``: the answer is not finished yet. The turn
         so far is sent back as the assistant message, with no new user turn,
         and the server carries on from it. The blocks of every leg are joined
-        and the usage summed, so the caller sees one turn.
+        and the usage summed, so the caller sees one turn. The container the
+        paused leg ran code in goes back with it, or the files it wrote so far
+        would be lost.
 
         Returns:
             The finished response, as one ``/v1/messages`` reply.
@@ -613,10 +644,16 @@ class AnthropicProvider(BaseProvider):
             _log.info("Anthropic paused the turn in a server tool loop; resuming it")
             follow_up = dict(payload)
             follow_up["messages"] = messages + [{"role": "assistant", "content": content}]
+            container_id = self._container_id(resp)
+            if container_id:
+                follow_up["container"] = container_id
+            container = resp.get("container")
             resp = self._post(follow_up, timeout)
             content.extend(resp.get("content") or [])
             for key in ("input_tokens", "output_tokens"):
                 usage[key] = usage.get(key, 0) + (resp.get("usage") or {}).get(key, 0)
+            if resp.get("container") is None and container is not None:
+                resp = {**resp, "container": container}
             if resp.get("stop_reason") != "pause_turn":
                 return {**resp, "content": content, "usage": usage}
         raise NonRetryableError(
@@ -718,6 +755,19 @@ class AnthropicProvider(BaseProvider):
             for tool in tools if isinstance(tool, dict)
         ):
             tools.append({"type": self._web_search_tool(request.model), "name": "web_search"})
+        if request.code_execution:
+            if not any(
+                str(tool.get("type", "")).startswith("code_execution_")
+                for tool in tools if isinstance(tool, dict)
+            ):
+                tools.append({"type": self._CODE_EXECUTION_TOOL, "name": "code_execution"})
+            if "container" not in payload:
+                # The container the history last ran code in, so its files are
+                # still there, and a run left pending beside a client tool call
+                # can finish. A container from extra_options is the caller's own.
+                container = self._history_container(request.messages)
+                if container:
+                    payload["container"] = container
         if tools:
             payload["tools"] = tools
             if request.tool_choice == "none":
@@ -741,6 +791,18 @@ class AnthropicProvider(BaseProvider):
             output_config.setdefault("effort", effort)
             payload["output_config"] = output_config
         return payload
+
+    def _history_container(self, messages: list[dict] | None) -> str | None:
+        """The container id of the latest turn of this provider that ran code.
+
+        Read from the ``provider_state`` this adapter writes. A history from
+        another provider, or one that never ran code, has none.
+        """
+        for msg in reversed(messages or []):
+            native = self._native_message(msg)
+            if isinstance(native, dict) and native.get("container"):
+                return str(native["container"])
+        return None
 
     def _web_search_tool(self, model: str) -> str:
         """The web search tool version this model takes.
@@ -838,7 +900,11 @@ class AnthropicProvider(BaseProvider):
         )
         version = self._model_version(model)
         summarised = version is None or version >= self._SUMMARISED_SINCE
-        native = resp.get("content", [])
+        blocks = resp.get("content", [])
+        container_id = self._container_id(resp)
+        # The container travels beside the blocks: a later call whose history
+        # holds this turn reuses it (_history_container()).
+        native = {"content": blocks, "container": container_id}
 
         return AiResponse(
             text=response_text,
@@ -849,5 +915,115 @@ class AnthropicProvider(BaseProvider):
             reasoning_is_summary=bool(raw_reasoning) and summarised,
             tool_calls=tool_calls,
             message=self._assistant_message(response_text, tool_calls, native),
-            grounding=self._grounding(native, request),
+            grounding=self._grounding(blocks, request),
+            code_execution=self._code_execution(blocks, container_id, request),
+        )
+
+    @staticmethod
+    def _container_id(resp: dict[str, Any]) -> str | None:
+        """The id of the container a response ran code in, or None."""
+        container = resp.get("container")
+        if isinstance(container, dict):
+            return container.get("id") or None
+        return None
+
+    def _code_execution(
+        self,
+        blocks: list[dict[str, Any]],
+        container_id: str | None,
+        request: AiRequest,
+    ) -> CodeExecution | None:
+        """Read the code runs out of the content blocks and fetch their files.
+
+        A ``server_tool_use`` block of a code sub-tool opens a run, and the
+        ``*_tool_result`` block with its id closes it. A run left without a
+        result is ``pending``: beside a client tool call the API returns the
+        code call alone, and the result arrives with the next request. Files
+        the code left in ``$OUTPUT_DIR`` come back as ``file_id`` entries of a
+        bash result and are downloaded here.
+        """
+        if not request.code_execution:
+            return None
+        runs: list[CodeRun] = []
+        by_id: dict[str, CodeRun] = {}
+        file_ids: list[str] = []
+        for block in blocks:
+            kind = str(block.get("type", ""))
+            if kind == "server_tool_use" and block.get("name") in self._CODE_SUB_TOOLS:
+                language = self._CODE_SUB_TOOLS[block["name"]]
+                tool_input = block.get("input") or {}
+                if language == "text_editor":
+                    code = json.dumps(tool_input, ensure_ascii=False)
+                else:
+                    code = str(tool_input.get("command") or tool_input.get("code") or "")
+                run = CodeRun(language=language, code=code, status="pending")
+                runs.append(run)
+                by_id[str(block.get("id", ""))] = run
+            elif kind.endswith("code_execution_tool_result"):
+                run = by_id.get(str(block.get("tool_use_id", "")))
+                if run is None:
+                    # A result for a call made in an earlier response, the one a
+                    # client tool call left pending.
+                    run = CodeRun(language="bash", code="")
+                    runs.append(run)
+                file_ids.extend(self._read_code_result(block.get("content"), run, request))
+        files = [self._download_file(file_id, request) for file_id in file_ids]
+        return self._build_code_execution(request, runs, files, container_id)
+
+    def _read_code_result(
+        self, content: Any, run: CodeRun, request: AiRequest
+    ) -> list[str]:
+        """Fill ``run`` from a code result's ``content``; return its file ids."""
+        if not isinstance(content, dict):
+            run.status = "error"
+            return []
+        error_code = content.get("error_code")
+        if error_code:
+            run.status = "timeout" if error_code == "execution_time_exceeded" else "error"
+            run.error = str(error_code)
+            if error_code == "unavailable":
+                _log.warning(
+                    "Anthropic code execution was unavailable for model '%s'",
+                    request.model,
+                )
+            return []
+        if content.get("type") == "text_editor_code_execution_view_result":
+            # A file the model looked at: its text is what the operation output.
+            run.output = str(content.get("content") or "")
+            run.status = "ok"
+            return []
+        run.output = str(content.get("stdout") or "")
+        run.error = str(content.get("stderr") or "")
+        return_code = content.get("return_code")
+        run.status = "ok" if return_code in (None, 0) else "error"
+        return [
+            str(entry["file_id"])
+            for entry in content.get("content") or []
+            if isinstance(entry, dict) and entry.get("file_id")
+        ]
+
+    def _download_file(self, file_id: str, request: AiRequest) -> CodeFile:
+        """Fetch a file the code produced, through the Files API.
+
+        A failed download does not fail the call: the answer is already paid
+        for, and retrying the call would run the code again. The file comes
+        back with ``data=None`` and its ``file_id``, and a warning is logged.
+        """
+        headers = {**self._auth_headers(), "anthropic-beta": _FILES_API_BETA}
+        url = f"{self.base_url}/v1/files/{file_id}"
+        name: str | None = None
+        mime_type: str | None = None
+        try:
+            meta = get_json(url, request.timeout, headers)
+            name = meta.get("filename") or None
+            mime_type = meta.get("mime_type") or None
+            data, served_type = get_bytes(f"{url}/content", request.timeout, headers)
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            _log.warning(
+                "Could not download file '%s' produced by code on Anthropic: %s",
+                file_id, exc,
+            )
+            return CodeFile(name=name, mime_type=mime_type, data=None, file_id=file_id)
+        return CodeFile(
+            name=name, mime_type=mime_type or served_type, data=data, file_id=file_id,
         )

@@ -29,6 +29,7 @@ Supported providers:
 | [docs/tool-calling.md](docs/tool-calling.md) | Defining tools, the tool loop over any number of turns, provider compatibility. |
 | [docs/logprobs.md](docs/logprobs.md) | Token log probabilities: the `logprobs` parameter and which providers return them. |
 | [docs/web-search.md](docs/web-search.md) | Grounding answers on a web search: the `web_search` parameter, the sources, provider support. |
+| [docs/code-execution.md](docs/code-execution.md) | Running the model's code in the provider's sandbox: the `code_execution` parameter, runs, files, provider support. |
 | [docs/warm-up.md](docs/warm-up.md) | `warm_up()`, `preload_model()`, `unload_model()` and `cleanup()`: preparing a provider and releasing what it holds. |
 | [docs/script-protocol.md](docs/script-protocol.md) | The JSON stdin/stdout contract any script must satisfy to act as a provider. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Internal design: the codemap, the layer boundaries, and the invariants. |
@@ -171,12 +172,11 @@ deliberately this coarse, is in [docs/reasoning.md](docs/reasoning.md).
 ### Tool Calling
 
 The library provides transport-level tool calling: it passes your `ToolDefinition` list to
-the model and returns any `ToolCall` the model requests. The execution loop stays yours.
-All providers support it, over any number of turns: append `response.message` and each
-`ToolResult.to_message()` to `messages`. The loop is worked through in
-[docs/tool-calling.md](docs/tool-calling.md). Web search is the one tool the provider runs
-itself: `web_search=True` grounds the answer and returns the sources in
-`response.grounding`, on the providers listed in [docs/web-search.md](docs/web-search.md).
+the model and returns any `ToolCall` it requests, on every provider and over any number of
+turns: append `response.message` and each `ToolResult.to_message()` to `messages`
+([docs/tool-calling.md](docs/tool-calling.md)). Two tools run on the provider's side:
+`web_search=True` grounds the answer ([docs/web-search.md](docs/web-search.md)) and
+`code_execution=True` runs code in a sandbox ([docs/code-execution.md](docs/code-execution.md)).
 
 ### Discovering Providers and Models
 

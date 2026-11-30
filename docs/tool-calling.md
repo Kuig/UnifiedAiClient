@@ -136,9 +136,9 @@ How `"none"` reaches the provider:
 The rules around it:
 
 - With no `tools`, `"none"` changes nothing, and no error is raised.
-- `"none"` together with `web_search=True` raises `ValueError` before anything is sent: on
-  Anthropic the same switch also blocks the search tool, so the search would silently
-  never run.
+- `"none"` together with `web_search=True` or `code_execution=True` raises `ValueError`
+  before anything is sent: on Anthropic the same switch also blocks the provider's own
+  tools, so the search or the code would silently never run.
 - A `tool_choice` in `extra_options` is the provider's own field and wins over this one.
 - Any other value raises `ValueError`. Forcing a call (`"required"`, or one named tool)
   is not offered: Claude Opus 5.5, Sonnet 5.5 and Fable refuse it with a 400, Meta's

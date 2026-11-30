@@ -1814,6 +1814,83 @@ class TestWebSearchLive(RequiresCredential, unittest.TestCase):
         self._assert_grounded(response)
 
 
+class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
+    """code_execution=True against Google's sandbox.
+
+    Anthropic is verified offline only, for lack of a key. A model id the
+    account cannot reach skips.
+    """
+
+    def _run(self, model: str, prompt: str, **kwargs):
+        from unified_ai_client import call_ai
+
+        self._require_credential("google_api_key")
+        try:
+            return call_ai(provider="google", model=model, prompt=prompt,
+                           code_execution=True, max_retries=0, timeout=180, **kwargs)
+        except Exception as exc:
+            if getattr(exc, "code", None) == 404:
+                self.skipTest(f"model '{model}' is not available: {exc}")
+            raise
+
+    def _assert_ran(self, response) -> None:
+        self.assertIsNotNone(response.code_execution)
+        if not response.code_execution.runs:
+            self.skipTest("the model answered without running code")
+        self.assertTrue(any(r.status == "ok" for r in response.code_execution.runs))
+
+    def test_a_computation_runs_and_prints(self) -> None:
+        response = self._run(
+            "gemini-3.5-flash",
+            "Run Python code to compute the sum of the first 50 prime numbers.",
+        )
+        self._assert_ran(response)
+        self.assertTrue(any("5117" in r.output for r in response.code_execution.runs))
+        self.assertIn("5", response.text)
+
+    def test_a_chart_comes_back_as_a_file(self) -> None:
+        response = self._run(
+            "gemini-3.5-flash",
+            "Run Python with matplotlib to plot y=x^2 for x from 0 to 10 and show it.",
+        )
+        self._assert_ran(response)
+        files = response.code_execution.files
+        if not files:
+            self.skipTest("the model drew no chart")
+        self.assertEqual(files[0].mime_type, "image/png")
+        self.assertTrue(files[0].data.startswith(b"\x89PNG"))
+        self.assertTrue(files[0].name)
+
+    def test_gemini_2_runs_code_alone(self) -> None:
+        response = self._run(
+            "gemini-2.5-flash", "Run Python code to compute 37 * 41.",
+        )
+        self._assert_ran(response)
+
+    def test_a_tool_loop_beside_code_execution_on_gemini_3(self) -> None:
+        """Function tools and the sandbox together, the history replayed from
+        provider_state, which carries the code Parts' ids and signatures."""
+        from unified_ai_client import ToolResult
+
+        prompt = ("Use get_weather for Rome, and run Python code to compute 37 * 41. "
+                  "Then report both in one sentence.")
+        tools = _loop_tools()
+        response = self._run("gemini-3.5-flash", prompt, tools=tools)
+        history: list[dict] = [{"role": "user", "content": prompt}]
+        rounds = 0
+        while response.tool_calls and rounds < 3:
+            rounds += 1
+            history.append(response.message)
+            history.extend(
+                ToolResult(call_id=tc.id, name=tc.name, content="22C and sunny").to_message()
+                for tc in response.tool_calls
+            )
+            response = self._run("gemini-3.5-flash", "", messages=history, tools=tools)
+        if not rounds:
+            self.skipTest("the model answered without calling a tool")
+        self.assertGreater(len(response.text), 0)
+
+
 class TestGoogleLive(RequiresCredential, unittest.TestCase):
     """End-to-end calls against the Google AI API."""
 

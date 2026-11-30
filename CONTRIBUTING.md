@@ -108,7 +108,8 @@ one-token completion rather than a free metadata GET. Set `SUPPORTS_EMBEDDINGS` 
 endpoint has been verified to take. Set `SUPPORTS_LOGPROBS` only when the documentation or a
 live test confirms the endpoint returns token log probabilities, and `SUPPORTS_WEB_SEARCH`
 only when the endpoint has a search tool a request can switch on, overriding
-`_web_search_payload()` on an OpenAI-compatible one. Set `TOOL_CHOICE_FIELD` to True only
+`_web_search_payload()` on an OpenAI-compatible one, and `SUPPORTS_CODE_EXECUTION` only
+when the endpoint runs code in a sandbox of its own that a request can switch on. Set `TOOL_CHOICE_FIELD` to True only
 when the adapter sends the endpoint's own control for `tool_choice="none"`; it is inherited
 True on an OpenAI-compatible one, so set it False there if the endpoint lacks
 `tool_choice: "none"`, and `call_ai()` leaves the tool definitions out instead. For a local server, set `PROBE_PATH` to a cheap GET path,
@@ -125,7 +126,7 @@ Then wire it in and document it:
 - `config.json.example`, `secrets.json.example` and `.env.example`;
 - the provider tables in `README.md`, `COMPARISON.md`, `docs/multimodal.md`,
   `docs/reasoning.md`, `docs/tool-calling.md`, `docs/warm-up.md`, `docs/logprobs.md`,
-  `docs/web-search.md`, the default-URL table in
+  `docs/web-search.md`, `docs/code-execution.md`, the default-URL table in
   `docs/configuration.md`, and the embeddings and `list_models` tables in `docs/api.md`;
 - an entry under `## [Unreleased]` in `CHANGELOG.md`;
 - a row in every hand-written table in `tests/test_provider_contracts.py`. Those tables are
@@ -134,6 +135,7 @@ Then wire it in and document it:
   `TestEmbeddingsSupportMatrix._SUPPORTS_EMBEDDINGS`,
   `TestLogprobsSupportMatrix._SUPPORTS_LOGPROBS`,
   `TestWebSearchSupportMatrix._SUPPORTS_WEB_SEARCH`,
+  `TestCodeExecutionSupportMatrix._SUPPORTS_CODE_EXECUTION`,
   `TestToolChoiceSupportMatrix._TOOL_CHOICE_FIELD` and
   `TestEmbeddingFileSupportMatrix._SUPPORT` assert the declared capabilities against an
   explicit list, so a provider added without a row there fails the suite. `TestDispatch` and

@@ -111,4 +111,6 @@ a given *model* supports it is the provider's answer to the request.
 
 `web_search=True` can be combined with `tools`. Pass it on every call of the loop: the
 search results each provider returns are kept in `response.message`, and replayed with the
-history like the rest of the turn (see [tool-calling.md](tool-calling.md)).
+history like the rest of the turn (see [tool-calling.md](tool-calling.md)). It can also be
+combined with [`code_execution=True`](code-execution.md), the other tool the provider runs
+itself.

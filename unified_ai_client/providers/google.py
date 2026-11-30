@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 import re
 import threading
@@ -23,6 +24,9 @@ from unified_ai_client.http import is_settled_status
 from unified_ai_client.models import (
     AiRequest,
     AiResponse,
+    CodeExecution,
+    CodeFile,
+    CodeRun,
     EmbeddingRequest,
     Grounding,
     ModelInfo,
@@ -146,6 +150,10 @@ class GoogleProvider(BaseProvider):
 
     # Grounding with Google Search, the google_search tool of Gemini 2.0 on.
     SUPPORTS_WEB_SEARCH: bool = True
+
+    # The code_execution tool: Python in Google's sandbox, 30 s per run, charts
+    # returned inline. Verified live on gemini-2.5-flash and gemini-3.5-flash.
+    SUPPORTS_CODE_EXECUTION: bool = True
 
     # FunctionCallingConfig(mode="NONE"). Honoured by gemini-2.5-flash, but
     # after a tool history gemini-3.5-flash still returns a function_call when
@@ -618,19 +626,26 @@ class GoogleProvider(BaseProvider):
         model's default in charge.
 
         Raises:
-            UnsupportedOperationError: If ``web_search`` and ``tools`` are both
-                set on a model older than Gemini 3.
+            UnsupportedOperationError: If ``web_search`` or ``code_execution``
+                is set together with ``tools`` on a model older than Gemini 3.
         """
         version = self._gemini_version(request.model)
-        if request.tools and request.web_search and version is not None and version < (3, 0):
-            # Verified live on gemini-2.5-flash, -flash-lite and -pro: "Built-in
-            # tools and Function Calling cannot be combined" without the
-            # server-side invocations, "Tool call context circulation is not
-            # enabled" with them. A name without a version is assumed recent.
+        built_in = [
+            name for name, enabled in (
+                ("web_search", request.web_search),
+                ("code_execution", request.code_execution),
+            ) if enabled
+        ]
+        if request.tools and built_in and version is not None and version < (3, 0):
+            # Verified live on gemini-2.5-flash (search also on -flash-lite and
+            # -pro): "Built-in tools and Function Calling cannot be combined"
+            # without the server-side invocations, "Tool call context
+            # circulation is not enabled" with them. A name without a version
+            # is assumed recent.
             raise UnsupportedOperationError(
-                f"Model '{request.model}' cannot combine web_search with function "
-                "tools; Gemini 3 and newer can. Drop one of the two, or use a "
-                "Gemini 3 model."
+                f"Model '{request.model}' cannot combine {' or '.join(built_in)} "
+                "with function tools; Gemini 3 and newer can. Drop one of the "
+                "two, or use a Gemini 3 model."
             )
         config_kwargs: dict[str, Any] = {
             "temperature": self._prefer_request(request.temperature, opts, "temperature"),
@@ -686,15 +701,19 @@ class GoogleProvider(BaseProvider):
             ]
             tools.append(types.Tool(function_declarations=declarations))
         tool_config: dict[str, Any] = {}
+        # Each a Tool of its own: one Tool carries one kind.
         if request.web_search:
-            # A Tool of its own: one Tool carries one kind.
             tools.append(types.Tool(google_search=types.GoogleSearch()))
-            if request.tools:
-                # Gemini 3 answers 400 to a built-in tool beside function
-                # declarations unless the server-side invocations are returned
-                # too (verified live on gemini-3.5-flash). They come back as
-                # tool_call/tool_response Parts, kept in provider_state for replay.
-                tool_config["include_server_side_tool_invocations"] = True
+        if request.code_execution:
+            tools.append(types.Tool(code_execution=types.ToolCodeExecution()))
+        if request.tools and built_in:
+            # Gemini 3 answers 400 to a built-in tool beside function
+            # declarations unless the server-side invocations are returned too
+            # (verified live on gemini-3.5-flash, for search and code alike).
+            # Search then comes back as tool_call/tool_response Parts, code
+            # still as executable_code/code_execution_result; both are kept in
+            # provider_state for replay.
+            tool_config["include_server_side_tool_invocations"] = True
         if request.tools and request.tool_choice == "none":
             tool_config["function_calling_config"] = types.FunctionCallingConfig(
                 mode="NONE"
@@ -720,7 +739,11 @@ class GoogleProvider(BaseProvider):
         reasoning_tokens = 0
         if hasattr(response, "usage_metadata") and response.usage_metadata is not None:
             usage = response.usage_metadata
-            input_tokens = getattr(usage, "prompt_token_count", 0) or 0
+            # A built-in tool's intermediate turns (code and its results, search
+            # results) are billed as input and reported apart from the prompt.
+            input_tokens = (getattr(usage, "prompt_token_count", 0) or 0) + (
+                getattr(usage, "tool_use_prompt_token_count", 0) or 0
+            )
             output_tokens = getattr(usage, "candidates_token_count", 0) or 0
             reasoning_tokens = getattr(usage, "thoughts_token_count", 0) or 0
 
@@ -769,7 +792,74 @@ class GoogleProvider(BaseProvider):
             tool_calls=tool_calls,
             message=self._assistant_message(response_text, tool_calls, native),
             grounding=self._grounding(response, request),
+            code_execution=self._code_execution(response, request),
         )
+
+    # How a code_execution_result outcome reads in CodeRun.status; any other
+    # outcome (OUTCOME_FAILED, an unknown one) is an error.
+    _CODE_OUTCOMES: dict[str, str] = {
+        "OUTCOME_OK": "ok",
+        "OUTCOME_DEADLINE_EXCEEDED": "timeout",
+    }
+
+    def _code_execution(self, response: Any, request: AiRequest) -> CodeExecution | None:
+        """Read the first candidate's code runs and the files they produced.
+
+        The code arrives as ``executable_code`` Parts and the result as
+        ``code_execution_result`` Parts, paired by ``id`` (verified live on
+        gemini-3.5-flash; a result without one goes to the latest run still
+        waiting). A chart arrives as an ``inline_data`` Part whose
+        ``display_name`` is the file name; ``output`` is absent when the code
+        printed nothing.
+        """
+        if not request.code_execution:
+            return None
+        try:
+            parts = response.candidates[0].content.parts or []
+        except (IndexError, AttributeError, TypeError):
+            parts = []
+        runs: list[CodeRun] = []
+        by_id: dict[str, CodeRun] = {}
+        files: list[CodeFile] = []
+        for part in parts:
+            code = getattr(part, "executable_code", None)
+            if code is not None:
+                run = CodeRun(
+                    language=str(getattr(code, "language", "") or "python")
+                    .rsplit(".", 1)[-1].lower(),
+                    code=getattr(code, "code", None) or "",
+                    status="pending",
+                )
+                runs.append(run)
+                if getattr(code, "id", None):
+                    by_id[code.id] = run
+                continue
+            result = getattr(part, "code_execution_result", None)
+            if result is not None:
+                run = by_id.get(getattr(result, "id", None) or "") or next(
+                    (r for r in reversed(runs) if r.status == "pending"), None
+                )
+                if run is None:
+                    run = CodeRun(language="python", code="")
+                    runs.append(run)
+                outcome = str(getattr(result, "outcome", "") or "").rsplit(".", 1)[-1]
+                run.status = self._CODE_OUTCOMES.get(outcome, "error")
+                output = getattr(result, "output", None) or ""
+                if run.status == "ok":
+                    run.output = output
+                else:
+                    run.error = output
+                continue
+            blob = getattr(part, "inline_data", None)
+            if blob is not None:
+                mime_type = getattr(blob, "mime_type", None)
+                name = getattr(blob, "display_name", None) or (
+                    f"output_{len(files) + 1}{mimetypes.guess_extension(mime_type or '') or ''}"
+                )
+                files.append(CodeFile(
+                    name=name, mime_type=mime_type, data=getattr(blob, "data", None),
+                ))
+        return self._build_code_execution(request, runs, files)
 
     def _grounding(self, response: Any, request: AiRequest) -> Grounding | None:
         """Read the first candidate's search, wherever this mode puts it.

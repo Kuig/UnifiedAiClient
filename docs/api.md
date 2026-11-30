@@ -55,9 +55,10 @@ def call_ai(
 | `extra_options` | `dict \| None` | `None` | Arbitrary provider-specific options merged into the payload last, overriding config-level values for the same key. |
 | `tools` | `list[ToolDefinition] \| None` | `None` | Tools the model may call. See [Tool Calling](tool-calling.md). |
 | `tool_results` | `list[ToolResult] \| None` | `None` | Results of previously requested tool calls, for the follow-up turn. When present, `prompt` is **not** re-appended to `messages`. |
-| `tool_choice` | `str` | `"auto"` | `"auto"` lets the model decide whether to call one of `tools`; `"none"` forbids it, for a text-only closing turn after a tool loop. Sent as the provider's own control where there is one, otherwise the definitions are left out. No effect without `tools`. `ValueError` for any other value, or for `"none"` with `web_search=True`. See [Tool Calling](tool-calling.md#forbidding-tool-calls-tool_choice). |
+| `tool_choice` | `str` | `"auto"` | `"auto"` lets the model decide whether to call one of `tools`; `"none"` forbids it, for a text-only closing turn after a tool loop. Sent as the provider's own control where there is one, otherwise the definitions are left out. No effect without `tools`. `ValueError` for any other value, or for `"none"` with `web_search=True` or `code_execution=True`. See [Tool Calling](tool-calling.md#forbidding-tool-calls-tool_choice). |
 | `logprobs` | `int \| None` | `None` | Token log probabilities: `0` for each generated token, `1` to `20` for that many alternatives as well. Refused before sending (`ValueError` out of range, `UnsupportedOperationError` on a provider without them). See [Token Log Probabilities](logprobs.md). |
 | `web_search` | `bool` | `False` | Lets the model search the web through the provider's own search tool; the searches and sources come back in `AiResponse.grounding`. Refused before sending (`ValueError` for a non-bool, `UnsupportedOperationError` on a provider without one). See [Web Search](web-search.md). |
+| `code_execution` | `bool` | `False` | Lets the model run code in the provider's own sandbox, within the same call; the code, its output and the files it produced come back in `AiResponse.code_execution`. Nothing runs on this machine. Refused before sending (`ValueError` for a non-bool, `UnsupportedOperationError` on a provider without one). See [Code Execution](code-execution.md). |
 
 A timeout is a retryable failure like any other, so the same request is sent again up to
 `max_retries` times with exponential backoff. A call that keeps timing out therefore occupies
@@ -617,7 +618,7 @@ The standard response object returned by `call_ai()`.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `text` | `str` | required | The generated response text. |
-| `input_tokens` | `int` | `0` | Prompt tokens consumed. |
+| `input_tokens` | `int` | `0` | Prompt tokens consumed. On `google` this includes the intermediate turns of a built-in tool (code and its results, search results), which Google bills as input. |
 | `output_tokens` | `int` | `0` | Completion tokens generated. |
 | `reasoning_tokens` | `int` | `0` | Tokens spent on internal reasoning. `0` where the provider does not report it. On Ollama and Anthropic the figure is estimated from the character ratio, not reported. |
 | `reasoning_text` | `str` | `""` | The reasoning transcript, when the model returned one. Populated whatever `thinking` was set to. |
@@ -625,6 +626,7 @@ The standard response object returned by `call_ai()`.
 | `tool_calls` | `list[ToolCall]` | `[]` | Tool calls the model requested. Empty when it answered with text. |
 | `logprobs` | `list[TokenLogprob] \| None` | `None` | One entry per generated token when `logprobs` was set, `None` otherwise. An empty list means the provider returned none. |
 | `grounding` | `Grounding \| None` | `None` | The searches and sources when `web_search=True`, `None` otherwise. Empty when the model answered without searching. |
+| `code_execution` | `CodeExecution \| None` | `None` | The code that ran and the files it produced when `code_execution=True`, `None` otherwise. Empty when the model answered without running code. |
 | `message` | `dict \| None` | `None` | This turn as a `messages` entry, ready to append: `role`, `content`, `tool_calls` (`id`, `name`, `arguments`) and an opaque, JSON-serialisable `provider_state` that the same provider replays as it is. Every built-in adapter sets it. |
 
 ### `ToolDefinition`
@@ -691,6 +693,40 @@ One page an answer was grounded on, in `Grounding.sources`.
 | `url` | `str` | required | The address as the provider reported it. On `google`, a redirect link that leads to the page. |
 | `title` | `str \| None` | `None` | The page title, or on `google` the site's domain. |
 
+### `CodeExecution`
+
+What a `code_execution=True` call ran and produced, in `AiResponse.code_execution`. See
+[Code Execution](code-execution.md).
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `runs` | `list[CodeRun]` | `[]` | The code the model ran, in order. |
+| `files` | `list[CodeFile]` | `[]` | The files the code produced, such as charts, in order. |
+| `container_id` | `str \| None` | `None` | On `anthropic`, the sandbox container the code ran in, reused by a later call whose `messages` hold this turn. `None` elsewhere. |
+
+### `CodeRun`
+
+One piece of code the provider ran, in `CodeExecution.runs`.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `language` | `str` | required | `"python"` on `google`; `"bash"` or `"text_editor"` on `anthropic`. |
+| `code` | `str` | required | The code or command. For a `"text_editor"` operation, its input as a JSON string. |
+| `output` | `str` | `""` | What it printed. |
+| `error` | `str` | `""` | Its stderr, or the provider's error code when the sandbox itself failed. |
+| `status` | `str` | `"ok"` | `"ok"`, `"error"` (failed or exited non-zero), `"timeout"`, or `"pending"` when its result arrives with the next call. |
+
+### `CodeFile`
+
+A file the code produced, in `CodeExecution.files`.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | `str \| None` | required | The file name the provider gave it. |
+| `mime_type` | `str \| None` | required | Its media type, such as `"image/png"`. |
+| `data` | `bytes \| None` | required | Its bytes. `None` only when downloading it failed, which is logged as a warning. |
+| `file_id` | `str \| None` | `None` | On `anthropic`, the Files API id it was downloaded from. `None` on `google`, which returns the bytes inline. |
+
 ### `ProviderConfig`
 
 The stateful settings of one provider, as registered by `configure_provider()`. Consumers
@@ -750,7 +786,8 @@ class-level `SUPPORTED_FILE_TYPES` declares which file classes the adapter accep
 `SUPPORTED_EMBEDDING_FILE_TYPES` which ones it can embed, `SUPPORTED_EXTENSIONS` which
 extensions of a class its endpoint decodes (empty: all of them), `SUPPORTS_LOGPROBS` whether
 `call_ai(logprobs=...)` can be honoured, `SUPPORTS_WEB_SEARCH` whether
-`call_ai(web_search=True)` can be, `TOOL_CHOICE_FIELD` whether it translates
+`call_ai(web_search=True)` can be, `SUPPORTS_CODE_EXECUTION` the same for
+`call_ai(code_execution=True)`, `TOOL_CHOICE_FIELD` whether it translates
 `call_ai(tool_choice="none")` into the endpoint's own control (when False, `call_ai()`
 leaves the tool definitions out instead), `SUPPORTS_UNLOAD` whether it holds
 a model resident at all, and `SUPPORTS_EMBEDDINGS` whether `embed()` is implemented.
@@ -849,7 +886,8 @@ those again with `batch_size=1` finds the one at fault.
 
 Raised when a provider is asked for something it does not offer at all: embeddings on
 `anthropic`, `meta`, `groq` or `xai`, a `dimensions` value a provider has no way to
-request, `logprobs` or `web_search` on a provider without them, or a mode a `script`
+request, `logprobs`, `web_search` or `code_execution` on a provider without them, or a
+mode a `script`
 declares unsupported (see
 [the script protocol](script-protocol.md)). Raised before anything is sent, except for the
 script, which is the one that says so. Subclasses `NonRetryableError` and
