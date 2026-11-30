@@ -63,7 +63,7 @@ as well.
 | Provider | Supported | How |
 |---|---|---|
 | `google` | ✅ | The `code_execution` tool. Python only. Verified live. |
-| `anthropic` | ✅ | The `code_execution_20260521` server tool. Bash and file edits. Verified offline only. |
+| `anthropic` | ✅ | The `code_execution_20260521` server tool. Bash and file edits. Verified live, including file downloads and container reuse across calls. |
 | `script` | ✅ | Passed in the payload; the script decides. See [the script protocol](script-protocol.md). |
 | `openai`, `xai` | ❌ | The code interpreter is on the Responses API, which this library does not speak. |
 | `mistral` | ❌ | The code interpreter is on the Agents API, not Chat Completions. |

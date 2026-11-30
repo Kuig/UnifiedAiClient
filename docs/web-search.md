@@ -50,7 +50,7 @@ Searches are billed by the provider on top of the tokens, at a rate of its own.
 | Provider | Supported | How |
 |---|---|---|
 | `google` | ✅ | The `google_search` tool, Gemini 2.0 and newer. Verified live. |
-| `anthropic` | ✅ | The `web_search` server tool. Verified offline only. |
+| `anthropic` | ✅ | The `web_search` server tool. Verified live. |
 | `openai` | ✅ | `web_search_options`, which Chat Completions honours only on the search models (`gpt-5-search-api`, `gpt-4o-search-preview`, `gpt-4o-mini-search-preview`). Any other model answers with a 400. Verified offline only. |
 | `script` | ✅ | Passed in the payload; the script decides. See [the script protocol](script-protocol.md). |
 | `xai` | ❌ | Search is on the Responses API, which this library does not speak. |

@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   come back in `AiResponse.code_execution`, a `CodeExecution` holding `CodeRun` and
   `CodeFile` entries, all exported. Supported on `google` (the `code_execution` tool,
   verified live), `anthropic` (the `code_execution_20260521` server tool, verified
-  offline only; files are downloaded from the Files API in the same call, and the
+  live; files are downloaded from the Files API in the same call, and the
   container is reused through the history) and `script` (a new `code_execution` payload
   field and an optional `code_execution` reply object). Refused before sending on every
   other provider, for a non-bool value, together with `tool_choice="none"`, and beside

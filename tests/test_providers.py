@@ -1678,7 +1678,7 @@ class TestLivePongSmoke(RequiresCredential, unittest.TestCase):
 
     _CASES: dict[str, tuple[str, str]] = {
         "google": ("gemini-2.5-flash", "google_api_key"),
-        "anthropic": ("claude-3-5-haiku-latest", "anthropic_api_key"),
+        "anthropic": ("claude-haiku-5-5", "anthropic_api_key"),
         "openai": ("gpt-4o-mini", "openai_api_key"),
     }
 
@@ -1834,8 +1834,8 @@ class TestWebSearchLive(RequiresCredential, unittest.TestCase):
 class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
     """code_execution=True against Google's sandbox.
 
-    Anthropic is verified offline only, for lack of a key. A model id the
-    account cannot reach skips.
+    Anthropic was verified live with a one-off script on claude-haiku-5-5;
+    no test here spends its sandbox. A model id the account cannot reach skips.
     """
 
     def _run(self, model: str, prompt: str, **kwargs):
