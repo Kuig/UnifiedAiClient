@@ -168,6 +168,21 @@ class GoogleProvider(BaseProvider):
         "image", "audio", "video", "document",
     })
 
+    # The lowest thinking_level per line, for thinking=False: (line, first
+    # version, level), the first match wins, LOW for anything unmatched
+    # (Gemini 4 documents no MINIMAL). All verified live: MINIMAL is a 400
+    # on 3.1 Pro, 3.7 Flash and 3.8 Flash, and accepted by 3, 3.5 and 3.6
+    # Flash and every 3.x Flash-Lite. Read by _min_thinking().
+    _MIN_THINKING_LEVELS: tuple[tuple[str, tuple[int, int], str], ...] = (
+        ("flash-lite", (3, 0), "MINIMAL"),
+        ("flash", (3, 7), "LOW"),
+        ("flash", (3, 0), "MINIMAL"),
+    )
+    _MIN_THINKING_LEVEL_FALLBACK: str = "LOW"
+    # Budget form, Gemini 2.5: Pro cannot switch thinking off ("Budget 0 is
+    # invalid", live), its floor is 128; Flash and Flash-Lite take 0.
+    _MIN_THINKING_BUDGET: dict[str, int] = {"pro": 128, "flash": 0, "flash-lite": 0}
+
     def __init__(self, config: ProviderConfig, api_key: str | None = None) -> None:
         """Initialize the Google provider.
 
@@ -325,35 +340,34 @@ class GoogleProvider(BaseProvider):
         """Build thinking configuration for the model.
 
         Adapts to model architecture: Gemini 3 and newer use thinking_level,
-        Gemini 2.5 uses thinking_budget, others (a name without a version
-        included) use a small budget default. When thinking is True, adds
-        include_thoughts=True so the SDK returns thought parts in the response
-        candidates.
+        and so does a name without a version (the ``-latest`` aliases point at
+        3.x models); Gemini 2.5 uses thinking_budget, and older names a small
+        budget. False asks for the lowest
+        control the line accepts (``_min_thinking()``), True for HIGH or a large
+        budget, at or above every model's default.
+
+        ``include_thoughts=True`` is set in every branch, "default" and False
+        included: the tri-state sets how much the model thinks, never whether
+        the trace comes back, and Gemini thinks even when told not to.
 
         Args:
             thinking: True, False, or "default" as passed to call_ai().
             model_name: The target model identifier.
 
         Returns:
-            ThinkingConfig instance, or None if thinking is disabled.
+            ThinkingConfig instance.
         """
         version = self._gemini_version(model_name)
-        uses_level = version is not None and version >= (3, 0)
+        # A name without a version is an alias of a recent model.
+        uses_level = version is None or version >= (3, 0)
         kwargs: dict[str, Any] = {}
 
         if thinking == "default":
             return types.ThinkingConfig(include_thoughts=True)
 
         if not thinking:
-            if uses_level:
-                try:
-                    kwargs["thinking_level"] = getattr(
-                        types.ThinkingLevel, "MINIMAL", "MINIMAL"
-                    )
-                except AttributeError:
-                    kwargs["thinking_level"] = "MINIMAL"
-            else:
-                kwargs["thinking_budget"] = 0
+            key = "thinking_level" if uses_level else "thinking_budget"
+            kwargs[key] = self._min_thinking(model_name, version)
         else:
             if uses_level:
                 try:
@@ -369,6 +383,40 @@ class GoogleProvider(BaseProvider):
 
         kwargs["include_thoughts"] = True
         return types.ThinkingConfig(**kwargs)
+
+    def _min_thinking(
+        self, model_name: str, version: tuple[int, int] | None
+    ) -> str | int:
+        """The lowest thinking control this model accepts, for thinking=False.
+
+        Sending a level or budget below the floor is a 400 (MINIMAL on 3.1
+        Pro and 3.7 Flash, a budget of 0 on 2.5 Pro), so the floor is looked
+        up per line and version. A name without a version is read as the
+        newest of its line, as ``_build_config()`` does for search: the
+        ``-latest`` aliases point at 3.x models, where a budget of 0 is a 400
+        on ``gemini-flash-lite-latest`` (live).
+
+        Args:
+            model_name: The target model identifier.
+            version: Its parsed ``_gemini_version()``.
+
+        Returns:
+            A ``thinking_level`` name from Gemini 3 on (and for a name without
+            a version), a ``thinking_budget`` before that.
+        """
+        name = model_name.lower()
+        line = (
+            "flash-lite" if "flash-lite" in name
+            else "flash" if "flash" in name
+            else "pro" if "pro" in name
+            else ""
+        )
+        if version is not None and version < (3, 0):
+            return self._MIN_THINKING_BUDGET.get(line, 0)
+        for rule_line, since, level in self._MIN_THINKING_LEVELS:
+            if rule_line == line and (version is None or version >= since):
+                return level
+        return self._MIN_THINKING_LEVEL_FALLBACK
 
     @staticmethod
     def _gemini_version(model: str) -> tuple[int, int] | None:

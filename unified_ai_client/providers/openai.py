@@ -33,6 +33,20 @@ class OpenAiProvider(OpenAiCompatProvider):
     REQUIRES_API_KEY: bool = True
     SECRETS_KEY: str = "openai_api_key"
     REASONING_PARAM: str | None = "reasoning_effort"
+    # (prefix, off, on); the first match wins, so "gpt-5." comes before "gpt-5".
+    # True sends "high" everywhere: the defaults are none or medium.
+    _REASONING_LEVELS: tuple[tuple[str, str | None, str | None], ...] = (
+        # 5.1 and later: none (the 5.1 default), low, medium, high.
+        ("gpt-5.", "none", "high"),
+        # gpt-5, -mini, -nano and dated snapshots: "none" is a 400 before 5.1.
+        ("gpt-5", "minimal", "high"),
+        # The o-series takes low, medium (default) and high.
+        ("o1", "low", "high"),
+        ("o3", "low", "high"),
+        ("o4", "low", "high"),
+        # "none" is a 400 on Chat Completions for the GPT-6 family.
+        ("gpt-6", "low", "high"),
+    )
 
     SUPPORTED_FILE_TYPES: frozenset[str] = frozenset({"image", "audio", "document"})
 

@@ -411,29 +411,57 @@ class TestAnthropicThinking(unittest.TestCase):
         """{"type": "disabled"} is a 400 on Opus 5.5, Fable and Sonnet 5.5.
 
         Sonnet 5.5 has its own off switch, between_tools. Opus 5.5 and Fable
-        have none, so the thinking field is left out and the effort lowered.
+        have none, so the effort is lowered instead; they still think, so the
+        adaptive form is sent to ask for the trace. It used to be left out,
+        and the trace came back empty.
         """
         provider = self._provider()
         self.assertEqual(
             provider._build_thinking_payload(False, "claude-sonnet-5-5", 8192),
-            {"type": "between_tools"},
+            {"type": "between_tools", "display": "summarized"},
         )
         for model in ("claude-opus-5-5", "claude-fable-5-1", "claude-fable-5"):
             with self.subTest(model=model):
-                self.assertIsNone(provider._build_thinking_payload(False, model, 8192))
-                self.assertEqual(provider._minimal_effort(False, model), "low")
+                self.assertEqual(
+                    provider._build_thinking_payload(False, model, 8192),
+                    {"type": "adaptive", "display": "summarized"},
+                )
+                self.assertEqual(provider._effort(False, model), "low")
         for model in ("claude-opus-5", "claude-sonnet-5-5"):
             with self.subTest(model=model):
-                self.assertIsNone(provider._minimal_effort(False, model))
-        self.assertIsNone(provider._minimal_effort("default", "claude-opus-5-5"))
+                self.assertIsNone(provider._effort(False, model))
+        self.assertIsNone(provider._effort("default", "claude-opus-5-5"))
 
-    def test_thinking_default_sends_nothing(self) -> None:
+    def test_thinking_true_raises_the_effort_to_high_only(self) -> None:
+        """True asks for more than the default, but never xhigh or max."""
         provider = self._provider()
-        for model in ("claude-sonnet-4-5", "claude-opus-5"):
+        for model in ("claude-opus-4-6", "claude-opus-5-5", "claude-fable-5"):
+            with self.subTest(model=model):
+                self.assertEqual(provider._effort(True, model), "high")
+        # The budget form has no effort to raise.
+        self.assertIsNone(provider._effort(True, "claude-sonnet-4-5"))
+
+    def test_thinking_default(self) -> None:
+        """"default" asks for the trace where the model thinks anyway.
+
+        From Claude 5 on the model thinks when the field is omitted, with the
+        trace omitted from 4.7 on, so "default" sends the adaptive form with
+        display summarized: same behaviour, trace returned. Below Claude 5
+        omitting the field means no thinking, so there is nothing to ask for.
+        """
+        provider = self._provider()
+        for model in ("claude-sonnet-4-5", "claude-opus-4-7"):
             with self.subTest(model=model):
                 self.assertIsNone(
                     provider._build_thinking_payload("default", model, 8192)
                 )
+        for model in ("claude-opus-5", "claude-sonnet-5-5", "claude-fable-5"):
+            with self.subTest(model=model):
+                self.assertEqual(
+                    provider._build_thinking_payload("default", model, 8192),
+                    {"type": "adaptive", "display": "summarized"},
+                )
+                self.assertIsNone(provider._effort("default", model))
 
     def test_unrecognisable_model_assumes_the_newer_form(self) -> None:
         """Guessing new breaks only models on their way out."""
@@ -465,10 +493,13 @@ class TestAnthropicThinking(unittest.TestCase):
         self.assertEqual(
             captured["thinking"], {"type": "adaptive", "display": "summarized"}
         )
+        self.assertEqual(captured["output_config"], {"effort": "high"})
 
     def test_minimal_effort_reaches_the_request(self) -> None:
         captured = self._call(model="claude-opus-5-5", thinking=False)
-        self.assertNotIn("thinking", captured)
+        self.assertEqual(
+            captured["thinking"], {"type": "adaptive", "display": "summarized"}
+        )
         self.assertEqual(captured["output_config"], {"effort": "low"})
 
     def test_a_caller_effort_wins_and_their_dict_is_untouched(self) -> None:
@@ -614,6 +645,62 @@ class TestOpenAiCompatReasoning(unittest.TestCase):
         captured = self._capture("openai", "OpenAiProvider", "default")
         self.assertNotIn("reasoning_effort", captured)
 
+    # The specification, by hand: (provider, model) -> (value for False, for
+    # True). False is the lowest level the family accepts, none where it can;
+    # True is above the family's default. None means the field is left out.
+    _LEVELS = {
+        ("openai", "gpt-5.1"): ("none", "high"),
+        ("openai", "gpt-5.6-pro"): ("none", "high"),
+        ("openai", "gpt-5"): ("minimal", "high"),
+        ("openai", "gpt-5-mini"): ("minimal", "high"),
+        ("openai", "gpt-5-2025-08-07"): ("minimal", "high"),
+        ("openai", "o3"): ("low", "high"),
+        ("openai", "o4-mini"): ("low", "high"),
+        ("openai", "gpt-6"): ("low", "high"),
+        ("openai", "unknown-model"): ("none", "high"),
+        ("mistral", "mistral-large-4-0"): ("low", "high"),
+        ("mistral", "mistral-medium-3-5"): ("none", "high"),
+        ("mistral", "mistral-small-latest"): ("none", "high"),
+        ("xai", "grok-4.7"): ("low", "xhigh"),
+        ("xai", "grok-4.6-fast"): ("low", "xhigh"),
+        ("xai", "grok-4.5"): ("low", "high"),
+        ("xai", "grok-4.3"): ("none", "high"),
+        ("xai", "grok-3-mini"): ("low", "high"),
+        ("groq", "openai/gpt-oss-120b"): ("low", "high"),
+        ("groq", "qwen/qwen3.8-27b"): ("none", "default"),
+        ("cohere", "command-a-reasoning-08-2025"): ("none", "high"),
+    }
+    _CLASSES = {
+        "openai": "OpenAiProvider", "mistral": "MistralProvider",
+        "xai": "XAiProvider", "groq": "GroqProvider", "cohere": "CohereProvider",
+    }
+
+    def test_levels_follow_the_model_family(self) -> None:
+        for (module, model), (off, on) in self._LEVELS.items():
+            provider = _provider_class(module, self._CLASSES[module])(
+                ProviderConfig(), api_key="fake"
+            )
+            for thinking, expected in ((False, off), (True, on)):
+                with self.subTest(provider=module, model=model, thinking=thinking):
+                    payload = provider._reasoning_payload(thinking, model)
+                    if expected is None:
+                        self.assertEqual(payload, {})
+                    else:
+                        self.assertEqual(payload, {"reasoning_effort": expected})
+
+    def test_the_model_reaches_the_lookup_through_call(self) -> None:
+        provider = _provider_class("xai", "XAiProvider")(ProviderConfig(), api_key="k")
+        captured: dict = {}
+
+        def fake_post(endpoint: str, payload: dict, timeout: int) -> dict:
+            captured.update(payload)
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+
+        request = AiRequest(provider="xai", model="grok-4.7", prompt="p", thinking=False)
+        with patch.object(provider, "_post", side_effect=fake_post):
+            provider.call(request)
+        self.assertEqual(captured["reasoning_effort"], "low")
+
     def test_providers_without_the_control_send_nothing(self) -> None:
         for module, class_name, api_key in (
             ("meta", "MetaProvider", "fake"),
@@ -694,6 +781,98 @@ class TestOpenAiCompatReasoning(unittest.TestCase):
             "/api/paas/v4/models",
             "/api/paas/v4/models",
         ])
+
+
+class TestReasoningTraceAlwaysRequested(unittest.TestCase):
+    """The trace is requested whatever thinking is, wherever the model may think.
+
+    thinking sets how much a model reasons, never whether reasoning_text can
+    be filled: Gemini thinks when told not to, Claude 5 thinks when the field
+    is omitted, Opus 5.5 cannot stop. Gating the request on thinking=True lost
+    the trace silently, more than once.
+    """
+
+    _THINKING = (True, False, "default")
+
+    def test_google_asks_for_thoughts_in_every_branch(self) -> None:
+        provider = _provider_class("google", "GoogleProvider")(ProviderConfig(), api_key="k")
+        for model in ("gemini-3.5-flash", "gemini-3-pro-preview", "gemini-2.5-pro",
+                      "gemini-2.5-flash", "gemini-4-hydrogen", "gemini-flash-latest"):
+            for thinking in self._THINKING:
+                with self.subTest(model=model, thinking=thinking):
+                    config = provider._build_thinking_config(thinking, model)
+                    self.assertIs(config.include_thoughts, True)
+
+    def test_anthropic_asks_for_the_summary_wherever_the_model_thinks(self) -> None:
+        """From 4.7 display defaults to "omitted": every thinking form must ask.
+
+        The only payloads allowed without it are the ones under which the
+        model does not think: the field omitted below Claude 5, and disabled.
+        """
+        provider = _provider_class("anthropic", "AnthropicProvider")(
+            ProviderConfig(), api_key="k"
+        )
+        for model in ("claude-opus-4-7", "claude-opus-5", "claude-opus-5-5",
+                      "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5",
+                      "some-unknown-model"):
+            for thinking in self._THINKING:
+                with self.subTest(model=model, thinking=thinking):
+                    payload = provider._build_thinking_payload(thinking, model, 8192)
+                    if payload is None:
+                        self.assertFalse(
+                            provider._matches(model, provider._THINKS_BY_DEFAULT_SINCE),
+                            "omitted on a model that thinks by default",
+                        )
+                    elif payload["type"] != "disabled":
+                        self.assertEqual(payload.get("display"), "summarized")
+
+
+class TestOpenAiCompatTraceParsing(unittest.TestCase):
+    """Every place an OpenAI-compatible endpoint puts the trace is read."""
+
+    @staticmethod
+    def _parse(message: dict) -> Any:
+        provider = _provider_class("groq", "GroqProvider")(ProviderConfig(), api_key="k")
+        request = AiRequest(provider="groq", model="m", prompt="p")
+        return provider._parse_response(
+            {"choices": [{"message": {"role": "assistant", **message}}], "usage": {}},
+            request,
+        )
+
+    def test_reasoning_content(self) -> None:
+        result = self._parse({"content": "a", "reasoning_content": "r"})
+        self.assertEqual((result.text, result.reasoning_text), ("a", "r"))
+
+    def test_reasoning_field(self) -> None:
+        """Groq's parsed format and gpt-oss put it in "reasoning"; it was lost."""
+        result = self._parse({"content": "a", "reasoning": "r"})
+        self.assertEqual((result.text, result.reasoning_text), ("a", "r"))
+
+    def test_mistral_chunk_list(self) -> None:
+        """Regression: a list content became AiResponse.text, trace lost."""
+        result = self._parse({"content": [
+            {"type": "thinking", "thinking": [{"type": "text", "text": "step 1. "},
+                                              {"type": "text", "text": "step 2."}]},
+            {"type": "text", "text": "answer"},
+        ]})
+        self.assertEqual(result.text, "answer")
+        self.assertEqual(result.reasoning_text, "step 1. step 2.")
+        # The native list is what goes back to Mistral on the next turn.
+        self.assertIsInstance(result.message["provider_state"]["data"]["content"], list)
+
+    def test_leading_think_block_is_split_off(self) -> None:
+        """Groq raw, LM Studio unseparated: the trace sat inside the answer."""
+        result = self._parse({"content": "<think>\nhmm\n</think>\n\nanswer"})
+        self.assertEqual((result.text, result.reasoning_text), ("answer", "hmm"))
+
+    def test_plain_text_is_left_alone(self) -> None:
+        result = self._parse({"content": "an answer mentioning <think> later"})
+        self.assertEqual(result.text, "an answer mentioning <think> later")
+        self.assertEqual(result.reasoning_text, "")
+
+    def test_a_separate_trace_wins_over_the_tag(self) -> None:
+        result = self._parse({"content": "<think>x</think>a", "reasoning_content": "r"})
+        self.assertEqual((result.text, result.reasoning_text), ("<think>x</think>a", "r"))
 
 
 # ---------------------------------------------------------------------------
@@ -2708,6 +2887,46 @@ class TestGeminiGeneration(unittest.TestCase):
             with self.subTest(model=model):
                 self.assertEqual(GoogleProvider._gemini_version(model), expected)
 
+    def test_thinking_false_asks_for_the_floor_of_each_line(self) -> None:
+        """False is the lowest control a line accepts, never one below it.
+
+        Verified live: MINIMAL is a 400 on 3.1 Pro, 3.7 Flash, 3.8 Flash,
+        gemini-flash-latest and gemini-pro-latest, accepted by 3, 3.5 and 3.6
+        Flash and every 3.x Flash-Lite; 2.5 Pro answers a budget of 0 with
+        "This model only works in thinking mode" and takes 128. Gemini 4
+        documents no MINIMAL on any line.
+        """
+        provider = self._provider()
+        levels = {
+            "gemini-3-flash-preview": "MINIMAL",
+            "gemini-3.5-flash": "MINIMAL",
+            "gemini-3.6-flash": "MINIMAL",
+            "gemini-3.7-flash": "LOW",
+            "gemini-3.8-flash": "LOW",
+            "gemini-3.1-flash-lite": "MINIMAL",
+            "gemini-3.5-flash-lite": "MINIMAL",
+            "gemini-3-pro-preview": "LOW",
+            "gemini-3.1-pro-preview": "LOW",
+            "gemini-4-hydrogen": "LOW",
+            "gemini-flash-latest": "LOW",
+            "gemini-flash-lite-latest": "MINIMAL",
+            "gemini-pro-latest": "LOW",
+        }
+        for model, expected in levels.items():
+            with self.subTest(model=model):
+                self.assertEqual(
+                    provider._build_thinking_config(False, model).thinking_level,
+                    expected,
+                )
+        budgets = {"gemini-2.5-pro": 128, "gemini-2.5-flash": 0,
+                   "gemini-2.5-flash-lite": 0}
+        for model, expected in budgets.items():
+            with self.subTest(model=model):
+                self.assertEqual(
+                    provider._build_thinking_config(False, model).thinking_budget,
+                    expected,
+                )
+
     def test_gemini_4_gets_a_thinking_level(self) -> None:
         """Regression: a substring check for 'gemini-3' sent gemini-4 a budget."""
         provider = self._provider()
@@ -2720,9 +2939,13 @@ class TestGeminiGeneration(unittest.TestCase):
         self.assertEqual(
             provider._build_thinking_config(True, "gemini-2.5-flash").thinking_budget, 24576
         )
-        # A name without a version keeps the small default budget it had.
+        # A name without a version is an alias of a 3.x model and gets a level;
+        # a budget of 0 was a 400 on gemini-flash-lite-latest (live).
         self.assertEqual(
-            provider._build_thinking_config(True, "gemini-flash-latest").thinking_budget, 1024
+            provider._build_thinking_config(True, "gemini-flash-latest").thinking_level, "HIGH"
+        )
+        self.assertEqual(
+            provider._build_thinking_config(True, "gemini-2.0-flash").thinking_budget, 1024
         )
 
     def test_search_beside_function_tools_is_refused_before_gemini_3(self) -> None:

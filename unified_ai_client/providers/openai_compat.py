@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from typing import Any
 
 from unified_ai_client.exceptions import UnsupportedFileError, UnsupportedOperationError
@@ -64,6 +65,20 @@ class OpenAiCompatProvider(BaseProvider):
     Sent only when ``thinking`` is True or False: a non-reasoning model rejects
     the parameter outright, so ``"default"`` must leave it out.
     """
+
+    _REASONING_LEVELS: tuple[tuple[str, str | None, str | None], ...] = ()
+    """Per-family values of ``REASONING_PARAM``: ``(model prefix, off, on)``.
+
+    ``thinking=False`` sends the lowest level the family accepts, none where
+    possible, and ``thinking=True`` a level above the family's default. The
+    accepted values differ from model to model ("none" is a 400 on several),
+    so a subclass lists its families here; the first prefix the lowercased
+    model name starts with wins, and a name matching none gets
+    ``_FALLBACK_LEVELS``. A value of None leaves the field out for that state.
+    """
+
+    _FALLBACK_LEVELS: tuple[str | None, str | None] = ("none", "high")
+    """The ``(off, on)`` pair for a model no ``_REASONING_LEVELS`` entry matches."""
 
     # image_url is the only block every one of these endpoints understands.
     SUPPORTED_FILE_TYPES: frozenset[str] = frozenset({"image"})
@@ -230,13 +245,15 @@ class OpenAiCompatProvider(BaseProvider):
             self._get(f"{self.API_PREFIX}/models", self._resolve_timeout(timeout))
         return True
 
-    def _reasoning_payload(self, thinking: bool | str) -> dict[str, Any]:
+    def _reasoning_payload(self, thinking: bool | str, model: str) -> dict[str, Any]:
         """Map the tri-state ``thinking`` onto this endpoint's request fields.
 
         The hook a subclass overrides when its reasoning control is not a single
         string field. Only called for an explicit True/False: "default" (the
         call_ai default) sends nothing, which keeps plain non-reasoning models
-        working, since they reject the parameter outright.
+        working, since they reject the parameter outright. The values come from
+        ``_reasoning_levels()``: the minimum for False, above the default for
+        True.
 
         A dict value returned here is merged with the caller's own dict under the
         same key, the caller's keys winning, so a hook can contribute to a field
@@ -244,13 +261,32 @@ class OpenAiCompatProvider(BaseProvider):
 
         Args:
             thinking: True or False.
+            model: Model identifier, which picks the accepted values.
 
         Returns:
             The fields to add to the request body, empty for no control.
         """
         if not self.REASONING_PARAM:
             return {}
-        return {self.REASONING_PARAM: "high" if thinking else "none"}
+        off, on = self._reasoning_levels(model)
+        value = on if thinking else off
+        return {} if value is None else {self.REASONING_PARAM: value}
+
+    def _reasoning_levels(self, model: str) -> tuple[str | None, str | None]:
+        """The ``(off, on)`` reasoning values for this model.
+
+        Args:
+            model: Model identifier as passed to call_ai().
+
+        Returns:
+            The pair from the first ``_REASONING_LEVELS`` prefix the model name
+            starts with, else ``_FALLBACK_LEVELS``.
+        """
+        name = model.lower()
+        for prefix, off, on in self._REASONING_LEVELS:
+            if name.startswith(prefix):
+                return off, on
+        return self._FALLBACK_LEVELS
 
     def _web_search_payload(self) -> dict[str, Any]:
         """The request fields that switch this endpoint's web search on.
@@ -482,7 +518,7 @@ class OpenAiCompatProvider(BaseProvider):
 
         mapped: dict[str, Any] = {}
         if request.thinking != "default" and request.thinking is not None:
-            mapped.update(self._reasoning_payload(request.thinking))
+            mapped.update(self._reasoning_payload(request.thinking, request.model))
         if request.web_search:
             mapped.update(self._web_search_payload())
 
@@ -497,11 +533,68 @@ class OpenAiCompatProvider(BaseProvider):
         payload.update(passthrough)
         return payload
 
+    _THINK_BLOCK = re.compile(r"\A\s*<think>(.*?)</think>\s*", re.DOTALL)
+
+    @classmethod
+    def _split_reasoning(cls, message: dict[str, Any]) -> tuple[str, str]:
+        """Separate the answer from the reasoning trace in a reply message.
+
+        Endpoints put the trace in four places, and all of them are read:
+        ``reasoning_content`` (llama-server, DeepSeek, xAI), ``reasoning``
+        (Groq, vLLM, OpenRouter), ``thinking`` chunks when ``content`` is a list
+        (Mistral, whose chunk carries its own list of text chunks), and a
+        leading ``<think>...</think>`` block inside the text itself (Groq's raw
+        format, LM Studio when it does not separate the trace, llama-server
+        with ``reasoning_format: none``). The last one is split off only when
+        no other place had a trace.
+
+        Args:
+            message: The ``choices[0].message`` object.
+
+        Returns:
+            ``(text, reasoning_text)``, either possibly empty.
+        """
+        content = message.get("content")
+        reasoning_parts: list[str] = []
+        if isinstance(content, list):
+            text_parts: list[str] = []
+            for chunk in content:
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("type") == "text":
+                    text_parts.append(chunk.get("text") or "")
+                elif chunk.get("type") == "thinking":
+                    inner = chunk.get("thinking")
+                    if isinstance(inner, list):
+                        reasoning_parts.extend(
+                            part.get("text") or "" for part in inner
+                            if isinstance(part, dict)
+                        )
+                    elif isinstance(inner, str):
+                        reasoning_parts.append(inner)
+            text = "".join(text_parts)
+        else:
+            text = content or ""
+
+        reasoning = (
+            message.get("reasoning_content")
+            or message.get("reasoning")
+            or "".join(reasoning_parts)
+        )
+        if not isinstance(reasoning, str):
+            reasoning = ""
+        if not reasoning:
+            match = cls._THINK_BLOCK.match(text)
+            if match:
+                reasoning = match.group(1).strip()
+                text = text[match.end():]
+        return text, reasoning
+
     def _parse_response(self, resp: dict[str, Any], request: AiRequest) -> AiResponse:
         """Read text, tool calls, the reasoning trace, logprobs and token counts.
 
-        ``reasoning_content`` is read even when thinking was not requested,
-        since a model may produce it anyway. With web search, the sources are
+        The trace is read even when thinking was not requested, since a model
+        may produce it anyway; ``_split_reasoning()`` knows where it can be. With web search, the sources are
         the ``url_citation`` annotations; the endpoint does not report the
         queries it ran.
         """
@@ -526,7 +619,7 @@ class OpenAiCompatProvider(BaseProvider):
         )
         total_output = usage.get("completion_tokens", 0)
 
-        text = choice.get("content") or ""
+        text, reasoning_text = self._split_reasoning(choice)
         native = {k: choice[k] for k in self._REPLAYED_MESSAGE_FIELDS if k in choice}
         native.setdefault("role", "assistant")
 
@@ -535,7 +628,7 @@ class OpenAiCompatProvider(BaseProvider):
             input_tokens=usage.get("prompt_tokens", 0),
             output_tokens=max(0, total_output - reasoning_tokens),
             reasoning_tokens=reasoning_tokens,
-            reasoning_text=choice.get("reasoning_content") or "",
+            reasoning_text=reasoning_text,
             tool_calls=tool_calls,
             message=self._assistant_message(text, tool_calls, native),
             logprobs=logprobs,

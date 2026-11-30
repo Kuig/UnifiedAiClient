@@ -782,6 +782,23 @@ class TestOllamaLive(ProviderRegistryIsolation):
         # reasoning_text may be empty if the model doesn't support thinking
         self.assertIsInstance(response.reasoning_text, str)
 
+    def test_ollama_live_default_thinking_still_returns_the_trace(self) -> None:
+        """With think omitted a thinking model reasons, and the trace arrives.
+
+        Verified on 0.40.19 with gemma4:e2b: /api/chat and /api/generate both
+        return it in the separate ``thinking`` field, so thinking="default"
+        needs nothing sent to keep reasoning_text filled.
+        """
+        model = self._require_model()
+        response = self._live_call(
+            model,
+            prompt="Is 91 prime? Answer briefly.",
+            max_tokens=self._MAX_TOKENS_THINKING,
+        )
+        if not response.reasoning_text:
+            self.skipTest(f"'{model}' did not think by default")
+        self.assertNotIn("<think>", response.text)
+
     def test_ollama_live_closing_turn_after_a_tool_round(self) -> None:
         """tool_choice="none" leaves the definitions out on Ollama, and the
         server accepts a history with tool calls and results without them."""
@@ -1557,14 +1574,14 @@ class TestGoogleOffline(unittest.TestCase):
         self.assertIs(cfg_g3_off.include_thoughts, True)
 
         cfg_g25_off = provider._build_thinking_config(
-            thinking=False, model_name="gemini-2.5-pro"
+            thinking=False, model_name="gemini-2.5-flash"
         )
         self.assertIsNotNone(cfg_g25_off)
         self.assertEqual(cfg_g25_off.thinking_budget, 0)
         self.assertIs(cfg_g25_off.include_thoughts, True)
 
         cfg_other_off = provider._build_thinking_config(
-            thinking=False, model_name="gemini-1.5-pro"
+            thinking=False, model_name="gemini-2.0-flash"
         )
         self.assertIsNotNone(cfg_other_off)
         self.assertEqual(cfg_other_off.thinking_budget, 0)
@@ -1940,6 +1957,23 @@ class TestGoogleLive(RequiresCredential, unittest.TestCase):
         )
         self.assertIsInstance(response.text, str)
         self.assertIsInstance(response.reasoning_text, str)
+
+    def test_google_live_thinking_false_is_accepted_on_every_line(self) -> None:
+        """thinking=False sends each line's floor, never one it refuses.
+
+        Until this was a table, False sent a budget of 0 to 2.5 Pro and to
+        gemini-pro-latest ("This model only works in thinking mode") and
+        MINIMAL to 3.7 and 3.8 Flash, all 400s.
+        """
+        from unified_ai_client import call_ai
+        for model in ("gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-3.8-flash",
+                      "gemini-flash-latest", "gemini-flash-lite-latest"):
+            with self.subTest(model=model):
+                response = call_ai(
+                    provider="google", model=model, prompt="Is 91 prime? One word.",
+                    thinking=False, timeout=120,
+                )
+                self.assertGreater(len(response.text), 0)
 
     def test_google_live_tool_calling(self) -> None:
         """Live Google test: gemini-2.5-flash tool calling (two-turn).

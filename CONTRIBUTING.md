@@ -83,7 +83,11 @@ packaging metadata only. Match the surrounding style by hand rather than adding 
 For an OpenAI-compatible endpoint, most of the work is already done. Subclass
 `OpenAiCompatProvider` and set `DEFAULT_URL`, plus `REQUIRES_API_KEY` and `SECRETS_KEY`
 for a cloud endpoint, and `REASONING_PARAM` if the API exposes a reasoning control. When
-that control is not a single string field, override `_reasoning_payload()` instead. Set
+the accepted values differ by model, list them in `_REASONING_LEVELS` as
+`(model prefix, value for False, value for True)`: the lowest level for `False`, a level
+above the model's default for `True`. When the control is not a single string field,
+override `_reasoning_payload()` instead. Whatever the control, the request must ask for
+the reasoning trace under every value of `thinking`, not only `True`. Set
 `API_PREFIX` if the API does not live under `/v1`, and `SUPPORTS_EMBEDDINGS = False` if it
 serves no embeddings endpoint. `REQUIRES_API_KEY` and `SECRETS_KEY` are declared on
 `BaseProvider` and read by the inherited `_require_api_key()`; setting them is all a cloud

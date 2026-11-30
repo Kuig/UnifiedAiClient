@@ -378,7 +378,7 @@ be an empty string.
 }
 ```
 
-> **Note on `reasoning_text`**: This field contains the model's thinking/reasoning process if produced. While thinking is explicitly requested via the `thinking` flag, some models may generate thoughts even when `thinking=false`. If reasoning is not supported or not produced, return `""` or omit the field. The thinking transcript is always returned to the caller via `AiResponse.reasoning_text` if present.
+> **Note on `reasoning_text`**: This field contains the model's thinking/reasoning process if produced. The `thinking` flag sets how much the model should reason, not whether the trace is returned: some models think even when `thinking=false`, so return the trace whenever there is one, whatever the flag. If reasoning is not supported or not produced, return `""` or omit the field. The thinking transcript is always returned to the caller via `AiResponse.reasoning_text` if present.
 
 ### 2.4 Input: `embed` payload (stdin), optional
 

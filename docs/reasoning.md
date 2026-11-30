@@ -13,17 +13,40 @@ print(response.text)            # Final answer
 print(response.reasoning_text)  # Thinking process
 ```
 
-`thinking` takes three values: `True`, `False`, and `"default"` (the default), which
-leaves the decision to the provider. Here is what each provider actually does with them:
+`thinking` takes three values, and they set **how much** the model reasons, never whether
+the trace comes back:
+
+- `False` asks for the lowest level the model accepts: none where reasoning can be
+  switched off, the floor where it cannot.
+- `True` asks for a level above the model's default, where the provider has a
+  gradation. Anthropic is capped at `high`, never `xhigh` or `max`, which burn tokens.
+- `"default"` (the default) leaves the decision to the provider.
+
+The trace is **always requested**, whatever the value, wherever the provider can return
+it. Models think even when told not to (Gemini does, and Opus 5.5 cannot stop), so a
+trace requested only for `True` would silently go missing. `reasoning_text` is filled
+whenever the model returned one.
+
+Where accepted values differ from model to model, the adapter looks them up in a table
+keyed by model family, and a model name it does not know gets `none` for `False` and
+`high` for `True`.
 
 | Provider | `True` | `False` | `"default"` |
 |---|---|---|---|
-| `google` | `thinking_level` on Gemini 3.x, `thinking_budget` on 2.5 | minimised explicitly | provider default, thoughts still captured |
-| `ollama` | sends `think: true`, on `/api/chat` and on `/api/generate` alike | sends `think: false` | field omitted |
-| `anthropic` | `{"type": "adaptive"}` on Claude 4.6 and later (with `"display": "summarized"` from 4.7, where the trace is otherwise returned empty), `{"type": "enabled", "budget_tokens": N}` below | `{"type": "disabled"}` on 4.6 and later; `{"type": "between_tools"}` on Sonnet 5.5 and later; on Opus 5.5 and later, and on every Fable and Mythos model, which cannot turn thinking off, the field is omitted and `output_config.effort` is set to `"low"`, the closest the API allows; below 4.6 the field is omitted, which is already the off state | field omitted |
-| `openai`, `mistral`, `groq`, `xai`, `cohere` | `reasoning_effort: "high"` | `reasoning_effort: "none"` | field omitted |
+| `google` | `thinking_level: HIGH` on Gemini 3 and later and on the `-latest` aliases, `thinking_budget: 24576` on 2.5 | the line's floor: `MINIMAL` on 3, 3.5 and 3.6 Flash and every 3.x Flash-Lite, `LOW` on Pro, 3.7 Flash and later, and Gemini 4; budget `0` on 2.5 Flash, `128` on 2.5 Pro, which cannot switch thinking off | provider default |
+| `anthropic` | `{"type": "adaptive"}` plus `output_config.effort: "high"` on Claude 4.6 and later, `{"type": "enabled", "budget_tokens": N}` below | `{"type": "disabled"}` on 4.6 and later; `between_tools` on Sonnet 5.5; on Opus 5.5, Fable and Mythos, which cannot switch thinking off, `adaptive` with `effort: "low"`; below 4.6 the field is omitted, which is already off | the field is omitted below Claude 5; from Claude 5 on, which thinks by default, `{"type": "adaptive"}` is sent only to ask for the trace |
+| `openai` | `reasoning_effort: "high"` | `none` on GPT-5.1 and later, `minimal` on GPT-5, `low` on the o-series and GPT-6 | field omitted |
+| `mistral` | `reasoning_effort: "high"` | `low` on Large 4, `none` elsewhere | field omitted |
+| `xai` | `xhigh` on Grok 4.6 and 4.7 (default `high`), `high` elsewhere | `none` on Grok 4.3, `low` on 4.5 to 4.7 and Grok 3 Mini, which cannot switch reasoning off | field omitted |
+| `groq` | `high` on GPT-OSS, `default` on Qwen, which has no other "on" value | `low` on GPT-OSS, `none` on Qwen | field omitted |
+| `cohere` | `reasoning_effort: "high"` | `reasoning_effort: "none"` | field omitted |
+| `ollama` | `think: true`, on `/api/chat` and on `/api/generate` alike | `think: false` | field omitted (a thinking model thinks, and the trace still arrives) |
 | `llamacpp` | `reasoning_effort: "high"` plus `chat_template_kwargs: {"enable_thinking": true}` | `reasoning_effort: "none"` plus `chat_template_kwargs: {"enable_thinking": false}` | fields omitted |
 | `meta`, `lmstudio` | no documented reasoning control in the API; the value is ignored | ignored | ignored |
+
+In the `anthropic` row, `display: "summarized"` goes with every thinking form on Claude
+4.7 and later, where the trace otherwise comes back empty. On Gemini, `include_thoughts`
+is sent in every case.
 
 On `llamacpp` the two fields reach two kinds of chat template: `reasoning_effort: "none"`
 is llama-server's own off switch, while Qwen-style templates (MiniCPM-V 4.5 among them)
@@ -31,7 +54,7 @@ read `enable_thinking`. A `chat_template_kwargs` you pass in `extra_options` is 
 the one above, your keys winning.
 
 > [!IMPORTANT]
-> On `openai`, `mistral`, `groq`, `xai` and `cohere`, `reasoning_effort` is only sent when you pass
+> On the OpenAI-compatible providers, `reasoning_effort` is only sent when you pass
 > `True` or `False` explicitly. This matters because a **non-reasoning model rejects the
 > parameter outright**: asking `gpt-4o` to think returns an error rather than silently
 > doing nothing. Leaving `thinking` at `"default"` never sends the field, so ordinary
@@ -61,11 +84,18 @@ covers what every provider shares, `extra_options` covers the rest.
 
 ## Reading the trace back
 
-Reasoning extraction is independent of all this. `reasoning_text` is populated whenever
-the model returns a trace, whatever `thinking` was set to (`reasoning_content` for the
-OpenAI-compatible providers, which llama-server fills by default and LM Studio when set
-to separate the trace, `thinking` blocks for Anthropic and Google, the `thinking`
-field for Ollama on both of its endpoints).
+Reasoning extraction is independent of `thinking`. `reasoning_text` is populated whenever
+the model returns a trace. On the OpenAI-compatible providers it is read from
+`reasoning_content` (llama-server, xAI's Grok 3 Mini), from `reasoning` (Groq), from the
+`thinking` chunks of a list-shaped `content` (Mistral), or, failing all of those, from a
+leading `<think>...</think>` block that is then removed from `text` (Groq's raw format,
+LM Studio when it does not separate the trace). Anthropic and Google return `thinking`
+blocks and parts, and Ollama a `thinking` field on both of its endpoints.
+
+Two providers cannot return a trace on the endpoint this library speaks: OpenAI's Chat
+Completions never includes the reasoning text, and xAI's Grok 4 models return it only
+encrypted, on the Responses API. There `reasoning_text` stays empty while
+`reasoning_tokens` still counts the reasoning.
 
 Check `reasoning_is_summary` before comparing traces across providers: Google returns a
 summary of its reasoning, and so does Anthropic from Claude 4 on; the others return the raw

@@ -24,6 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `thinking=False` asks for the lowest reasoning level each model accepts, and
+  `thinking=True` for a level above its default, looked up per model family where the
+  accepted values differ. `False` now sends `minimal` to GPT-5, `low` to the o-series,
+  GPT-6, Mistral Large 4, Grok 4.5 to 4.7, Grok 3 Mini and Groq's GPT-OSS, where `none`
+  is a 400; `True` sends `xhigh` to Grok 4.6 and 4.7, whose default is `high`, and
+  `default` to Groq's Qwen. Unknown names keep `none` and `high`. Verified offline only.
+- On `google`, `thinking=False` sends each line's floor instead of a flat `MINIMAL` or a
+  budget of 0, which were 400s on 2.5 Pro, 3.1 Pro, 3.7 and 3.8 Flash and the `-latest`
+  aliases (verified live). A model name without a version is now read as a recent one
+  and gets a `thinking_level`, like the aliases it names.
+- On `anthropic`, `thinking=True` on Claude 4.6 and later also sends
+  `output_config.effort: "high"`: above or at the default, never `xhigh` or `max`.
+- The OpenAI-compatible hook is now `_reasoning_payload(thinking, model)`; a subclass
+  overriding it adds the `model` argument.
 - On `anthropic`, the `data` of `AiResponse.message["provider_state"]` is now
   `{"content": [...], "container": id}` instead of the bare list of content blocks, so a
   history carries the code execution container along. The state stays opaque, and a
@@ -31,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The reasoning trace is requested whatever `thinking` is, and read wherever an endpoint
+  puts it. `anthropic` asked for `display: "summarized"` only with `thinking=True`, so on
+  Claude 5 with `"default"` (thinking by default) and on Opus 5.5 and Fable with `False`
+  (thinking that cannot be switched off) the model reasoned and `reasoning_text` came
+  back empty. The OpenAI-compatible providers now also read the `reasoning` field
+  (Groq), Mistral's `thinking` chunks, which turned `AiResponse.text` into a list, and a
+  leading `<think>` block left inside the answer (Groq's raw format, LM Studio), which is
+  moved out of `text`.
 - `google` counts in `input_tokens` the intermediate turns of a built-in tool (the code
   and its results, the search results), which Google bills as input and reports apart
   from the prompt. A code execution call measured live reported 120 input tokens out of

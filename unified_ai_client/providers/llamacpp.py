@@ -35,7 +35,7 @@ class LlamaCppProvider(OpenAiCompatProvider):
     # warming up has to send a completion rather than the inherited metadata GET.
     LAZY_MODEL_LOAD: bool = True
 
-    def _reasoning_payload(self, thinking: bool | str) -> dict[str, Any]:
+    def _reasoning_payload(self, thinking: bool | str, model: str) -> dict[str, Any]:
         """Turn thinking on or off through both of llama-server's controls.
 
         ``reasoning_effort: "none"`` is the server's own off switch; any other
@@ -47,6 +47,7 @@ class LlamaCppProvider(OpenAiCompatProvider):
 
         Args:
             thinking: True or False.
+            model: Model identifier, unused: the switch is the same for all.
 
         Returns:
             Both fields, merged with any ``chat_template_kwargs`` the caller set.

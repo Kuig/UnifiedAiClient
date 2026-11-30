@@ -105,9 +105,19 @@ class AnthropicProvider(BaseProvider):
     # Models whose off switch is {"type": "between_tools"}, "disabled" being a
     # 400 there too.
     _BETWEEN_TOOLS_SINCE: dict[str, tuple[int, int]] = {"sonnet": (5, 5)}
+    # Family to first version that thinks when the field is omitted (Claude 5
+    # on, per the API primer). There thinking="default" still sends the
+    # adaptive form, to ask for the trace without changing the behaviour.
+    _THINKS_BY_DEFAULT_SINCE: dict[str, tuple[int, int]] = {
+        "opus": (5, 0), "sonnet": (5, 0), "haiku": (5, 0),
+        "fable": (0, 0), "mythos": (0, 0),
+    }
     # What thinking=False becomes on a model in _NO_DISABLE_SINCE: the lowest
     # effort the API offers, the closest it allows to "off".
     _MINIMAL_EFFORT: str = "low"
+    # What thinking=True sends on the adaptive models: at or above the API
+    # default, and deliberately not xhigh or max, which burn tokens.
+    _RAISED_EFFORT: str = "high"
 
     # The web search server tool. The dynamic-filtering version is taken only
     # by the families and versions below; every other model, an unrecognised
@@ -236,52 +246,78 @@ class AnthropicProvider(BaseProvider):
             max_tokens: Resolved output cap. Anthropic requires
                 ``budget_tokens`` to stay below it.
 
+        The trace is asked for (``display: "summarized"``) wherever the model
+        may think, whatever ``thinking`` is: the tri-state sets how much the
+        model reasons, never whether the trace comes back. That is why
+        "default" still sends the adaptive form on a model that thinks when
+        the field is omitted, and why False on a model that cannot stop
+        thinking sends it too, the effort being lowered by ``_effort()``.
+
         Returns:
             The dict to send as ``thinking``, or None to leave it out entirely.
         """
-        if thinking == "default" or thinking is None:
-            return None
-
         adaptive = self._uses_adaptive_thinking(model)
+
+        if thinking == "default" or thinking is None:
+            if adaptive and self._matches(model, self._THINKS_BY_DEFAULT_SINCE):
+                return self._with_display({"type": "adaptive"}, model)
+            return None
 
         if thinking:
             if adaptive:
-                payload: dict[str, Any] = {"type": "adaptive"}
-                # From 4.7 the trace comes back empty unless asked for; this
-                # changes what is returned, not what is computed or billed.
-                version = self._model_version(model)
-                if version is None or version >= self._DISPLAY_SINCE:
-                    payload["display"] = "summarized"
-                return payload
+                return self._with_display({"type": "adaptive"}, model)
             budget = max(self._MIN_THINKING_BUDGET, max_tokens // 2)
             return {"type": "enabled", "budget_tokens": budget}
 
         # Older models have no 'disabled' form: their thinking is off unless enabled.
         if not adaptive:
             return None
-        # These cannot switch it off; _minimal_effort() lowers the effort instead.
+        # These cannot switch it off; _effort() lowers the effort instead.
         if self._matches(model, self._NO_DISABLE_SINCE):
-            return None
+            return self._with_display({"type": "adaptive"}, model)
         if self._matches(model, self._BETWEEN_TOOLS_SINCE):
-            return {"type": "between_tools"}
+            return self._with_display({"type": "between_tools"}, model)
         return {"type": "disabled"}
 
-    def _minimal_effort(self, thinking: bool | str, model: str) -> str | None:
-        """The effort to send for thinking=False on a model that cannot disable it.
+    def _with_display(self, payload: dict[str, Any], model: str) -> dict[str, Any]:
+        """Ask for the summarized trace where it would otherwise be omitted.
 
-        On those models ``{"type": "disabled"}`` is a 400, so "off" cannot be
-        expressed. The lowest effort is the closest the API allows, the same
-        compromise Google's Gemini 3 forces with ``thinking_level=MINIMAL``.
+        From 4.7 ``display`` defaults to ``"omitted"`` and the thinking blocks
+        come back empty; asking for ``"summarized"`` changes what is returned,
+        not what is computed or billed.
+
+        Args:
+            payload: The ``thinking`` dict, modified in place.
+            model: Model identifier.
+
+        Returns:
+            The same dict.
+        """
+        version = self._model_version(model)
+        if version is None or version >= self._DISPLAY_SINCE:
+            payload["display"] = "summarized"
+        return payload
+
+    def _effort(self, thinking: bool | str, model: str) -> str | None:
+        """The ``output_config.effort`` that goes with the thinking tri-state.
+
+        False on a model that cannot disable thinking gets the lowest effort,
+        the closest the API allows to "off" (``{"type": "disabled"}`` is a 400
+        there), the same compromise Google's Gemini 3 forces with
+        ``thinking_level=MINIMAL``. True on an adaptive model gets ``high``:
+        at or above the API default, and never ``xhigh`` or ``max``.
 
         Args:
             thinking: True, False, or "default" as passed to call_ai().
             model: Model identifier.
 
         Returns:
-            The effort level to send, or None when there is nothing to lower.
+            The effort level to send, or None to leave the field out.
         """
         if thinking is False and self._matches(model, self._NO_DISABLE_SINCE):
             return self._MINIMAL_EFFORT
+        if thinking is True and self._uses_adaptive_thinking(model):
+            return self._RAISED_EFFORT
         return None
 
     @staticmethod
@@ -783,7 +819,7 @@ class AnthropicProvider(BaseProvider):
             payload["thinking"] = thinking_payload
             self._apply_thinking_constraints(payload)
 
-        effort = self._minimal_effort(request.thinking, request.model)
+        effort = self._effort(request.thinking, request.model)
         if effort is not None:
             # Copied, not updated in place: an output_config from extra_options
             # is the caller's own dict, and an effort set there wins.

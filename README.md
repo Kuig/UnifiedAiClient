@@ -165,9 +165,10 @@ print(response.text)            # Final answer
 print(response.reasoning_text)  # Thinking process
 ```
 
-`thinking` takes `True`, `False`, or `"default"`, which leaves the decision to the
-provider. What each provider does with those three values, and why the parameter is
-deliberately this coarse, is in [docs/reasoning.md](docs/reasoning.md).
+`thinking` takes `True` (above the model's default), `False` (the lowest level the model
+accepts), or `"default"`, which leaves the decision to the provider. The trace is
+requested in all three cases. What each provider does with those values, and why the
+parameter is deliberately this coarse, is in [docs/reasoning.md](docs/reasoning.md).
 
 ### Tool Calling
 
