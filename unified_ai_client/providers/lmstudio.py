@@ -22,3 +22,6 @@ class LmStudioProvider(OpenAiCompatProvider):
     # LM Studio loads a model on first inference, so warming up has to send a
     # completion rather than the inherited metadata GET.
     LAZY_MODEL_LOAD: bool = True
+
+    # Serves from this machine, without a placement control a request can set.
+    REMOTE: bool = False

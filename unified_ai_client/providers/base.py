@@ -20,7 +20,9 @@ if TYPE_CHECKING:
         CodeFile,
         CodeRun,
         EmbeddingRequest,
+        GpuPlan,
         Grounding,
+        LoadedModel,
         ModelInfo,
         TokenLogprob,
         ToolCall,
@@ -121,6 +123,30 @@ class BaseProvider(ABC):
     an adapter that declared True and then never read the value would let the
     model call tools after the caller forbade it. Asserted against a
     hand-written table.
+    """
+
+    REMOTE: bool = False
+    """Whether the models this provider serves run somewhere other than this machine.
+
+    True for a cloud endpoint. Read where "nothing is loaded here" is the whole
+    answer: ``list_loaded_models()`` returns ``[]`` and ``spare_gpu`` is honoured
+    by doing nothing. False is the safe default, since it makes both refuse
+    rather than claim something about a server they cannot see. Kept in step
+    with the ``local`` field of ``list_providers()`` by a contract test.
+    """
+
+    SUPPORTS_SPARE_GPU: bool = False
+    """Whether this provider acts on ``spare_gpu=True`` for a model it runs locally.
+
+    ``spare_gpu`` asks a local server to leave the GPU to the models already on
+    it. A ``REMOTE`` provider honours it by construction, since it loads
+    nothing on this machine, and needs no flag. Among the rest,
+    True only where the adapter really controls the placement (``ollama``) or
+    hands the request to something that may (``script``); a local server whose
+    loads this library cannot steer (``lmstudio``, ``llamacpp``) stays False and
+    ``call_ai()`` refuses the request before sending it. An adapter that sets
+    it True also accepts a ``spare_gpu`` keyword on ``warm_up()`` and
+    ``preload_model()``. Asserted against a hand-written table.
     """
 
     SUPPORTED_EMBEDDING_FILE_TYPES: frozenset[str] = frozenset()
@@ -842,6 +868,49 @@ class BaseProvider(ABC):
         raise NotImplementedError(
             f"Provider '{self.provider_name}' does not support listing models."
         )
+
+    def list_loaded_models(self, *, timeout: int | None = None) -> list[LoadedModel]:
+        """List the models this provider holds in memory on this machine, and where.
+
+        A ``REMOTE`` provider holds nothing here, so ``[]`` is the true answer
+        and costs no request. Any other provider raises
+        unless it overrides this: a local server that keeps models resident
+        without telling this library would make ``[]`` a false answer.
+
+        Args:
+            timeout: Seconds to wait for the request. ``None`` falls back to the
+                provider's configured timeout.
+
+        Returns:
+            One ``LoadedModel`` per resident model.
+
+        Raises:
+            UnsupportedOperationError: If the provider cannot say what it holds.
+        """
+        if self.REMOTE:
+            return []
+        raise UnsupportedOperationError(
+            f"Provider '{self.provider_name}' cannot report which models it "
+            "holds in memory."
+        )
+
+    def _plan_spare_gpu(self, model: str) -> GpuPlan:
+        """Decide how a ``spare_gpu=True`` request treats the local GPU.
+
+        Called by ``client.py`` right before each attempt, so a retry sees the
+        server as it is then. The default plans nothing, which is right for a
+        cloud provider and for ``script``, whose payload carries the flag and
+        leaves the decision to the script.
+
+        Args:
+            model: The model the request is for.
+
+        Returns:
+            The plan the adapter applies to the request.
+        """
+        from unified_ai_client.models import GpuPlan
+
+        return GpuPlan()
 
     def warm_up(
         self,

@@ -18,6 +18,7 @@ from unified_ai_client.models import (
     CodeFile,
     CodeRun,
     EmbeddingRequest,
+    GpuPlan,
     Grounding,
     ProviderConfig,
     ToolCall,
@@ -137,6 +138,8 @@ class ScriptProvider(BaseProvider):
     SUPPORTS_WEB_SEARCH: bool = True
     # The same for running code: a field, honoured or ignored by the script.
     SUPPORTS_CODE_EXECUTION: bool = True
+    # A field again: a script relaying to a local server decides where it loads.
+    SUPPORTS_SPARE_GPU: bool = True
 
     # tool_choice travels as a payload field with the tools still in place: a
     # script relaying to an API that wants the definitions beside a tool
@@ -212,6 +215,7 @@ class ScriptProvider(BaseProvider):
             "web_search": request.web_search,
             "code_execution": request.code_execution,
             "tool_choice": request.tool_choice,
+            "spare_gpu": request.spare_gpu is not None,
         }
 
         data = _run_script(cmd, payload, request.timeout)
@@ -324,6 +328,8 @@ class ScriptProvider(BaseProvider):
         keep_alive: str | int | None = None,
         context_size: int | None = None,
         extra_options: dict | None = None,
+        *,
+        spare_gpu: GpuPlan | None = None,
     ) -> None:
         """Ask the script to preload itself via the 'preload' protocol mode.
 
@@ -342,6 +348,8 @@ class ScriptProvider(BaseProvider):
                 to the registered value, then to null.
             extra_options: Additional script-specific settings, merged over
                 the ones registered via ``configure_provider()``.
+            spare_gpu: Set when the caller asked for ``spare_gpu=True``;
+                travels as the boolean ``spare_gpu`` field.
         """
         cmd = _resolve_interpreter(model)
         registered = self.config.extra_options or {}
@@ -355,6 +363,7 @@ class ScriptProvider(BaseProvider):
             ),
             "extra_options": merged_options or None,
             "timeout": self.config.timeout,
+            "spare_gpu": spare_gpu is not None,
         }
         self._run_optional_mode(cmd, payload, self.config.timeout)
 
@@ -365,6 +374,7 @@ class ScriptProvider(BaseProvider):
         *,
         keep_alive: str | int | None = None,
         timeout: int | None = None,
+        spare_gpu: GpuPlan | None = None,
     ) -> bool:
         """Ask the script to warm itself up via the 'warm_up' protocol mode.
 
@@ -382,6 +392,8 @@ class ScriptProvider(BaseProvider):
                 null when neither source set one.
             timeout: Seconds to allow the script. Defaults to the timeout
                 registered for this provider.
+            spare_gpu: Set when the caller asked for ``spare_gpu=True``;
+                travels as the boolean ``spare_gpu`` field.
 
         Returns:
             True if the script reported that it warmed up, False if it does not
@@ -394,6 +406,7 @@ class ScriptProvider(BaseProvider):
             "file_path": normalize_file_paths(file_paths),
             "keep_alive": self._resolve_keep_alive(keep_alive),
             "timeout": effective_timeout,
+            "spare_gpu": spare_gpu is not None,
         }
         data = self._run_optional_mode(cmd, payload, effective_timeout)
         if data is None:
@@ -449,10 +462,11 @@ class ScriptProvider(BaseProvider):
         One subprocess per input: the protocol's ``embed`` payload carries a
         single ``text``, and a batch field a script did not know about would be
         ignored, returning one vector where several were expected. Files, a
-        vector size and the merged ``extra_options`` (configured and call-time,
-        as in ``generate``) travel as the optional ``file_path``, ``dimensions``
-        and ``extra_options`` fields, sent only when set, so the payload of a
-        plain text request is exactly what it always was.
+        vector size, the merged ``extra_options`` (configured and call-time,
+        as in ``generate``) and ``spare_gpu`` travel as the optional
+        ``file_path``, ``dimensions``, ``extra_options`` and ``spare_gpu``
+        fields, sent only when set, so the payload of a plain text request is
+        exactly what it always was.
 
         Args:
             request: The embedding request. ``request.model`` is the script path.
@@ -480,6 +494,8 @@ class ScriptProvider(BaseProvider):
                 payload["dimensions"] = request.dimensions
             if opts:
                 payload["extra_options"] = opts
+            if request.spare_gpu is not None:
+                payload["spare_gpu"] = True
             data = _run_script(cmd, payload, request.timeout)
             vectors.append([float(x) for x in data["embedding"]])
         return self._check_vector_count(vectors, request)

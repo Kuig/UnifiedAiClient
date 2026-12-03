@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from typing import Any
 
 from unified_ai_client.exceptions import UnsupportedOperationError
@@ -11,6 +12,7 @@ from unified_ai_client.models import (
     AiRequest,
     AiResponse,
     EmbeddingRequest,
+    LoadedModel,
     ModelInfo,
     ToolDefinition,
     ToolResult,
@@ -50,6 +52,7 @@ def call_ai(
     web_search: bool = False,
     code_execution: bool = False,
     tool_choice: str = "auto",
+    spare_gpu: bool = False,
 ) -> AiResponse:
     """Main routing function for all unified AI text generation requests.
 
@@ -120,6 +123,12 @@ def call_ai(
             answer at the end of a tool loop. Where the provider has no such
             control, the definitions are left out of the request instead. With
             no ``tools`` it changes nothing.
+        spare_gpu: ``True`` leaves the local GPU to the models already on it,
+            for a tool whose caller may be a model on the same GPU. A model
+            already in memory is used where it is, with its own load options
+            and residency; one that is not is loaded on the CPU when another
+            model holds GPU memory, normally otherwise. Decided again before
+            each attempt. A cloud provider honours it by doing nothing.
 
     Returns:
         ``AiResponse`` dataclass containing response text, token metrics,
@@ -127,13 +136,13 @@ def call_ai(
 
     Raises:
         ValueError: If ``logprobs`` is not an integer from 0 to 20,
-            ``web_search`` or ``code_execution`` is not a bool,
+            ``web_search``, ``code_execution`` or ``spare_gpu`` is not a bool,
             ``tool_choice`` is neither ``"auto"`` nor ``"none"``, or
             ``tool_choice="none"`` is combined with ``web_search=True`` or
             ``code_execution=True``.
-        UnsupportedOperationError: If ``logprobs``, ``web_search`` or
-            ``code_execution`` is set and the provider cannot honour it.
-            Raised before anything is sent.
+        UnsupportedOperationError: If ``logprobs``, ``web_search``,
+            ``code_execution`` or ``spare_gpu`` is set and the provider cannot
+            honour it. Raised before anything is sent.
     """
     _register_cleanup()
 
@@ -147,6 +156,7 @@ def call_ai(
     _check_web_search(prov, web_search)
     _check_code_execution(prov, code_execution)
     _check_tool_choice(tool_choice, web_search, code_execution)
+    _check_spare_gpu(prov, spare_gpu)
     if tool_choice == "none" and tools and not getattr(prov, "TOOL_CHOICE_FIELD", False):
         # Nothing to forbid on the wire, so nothing to call: the definitions
         # are the one thing the model needs to make a call at all.
@@ -158,7 +168,9 @@ def call_ai(
         tools = None
     # Recorded before the call, not after: a model that loaded and then timed
     # out is resident all the same, and still has to be released at exit.
-    _record_loaded(provider, prov, model)
+    # Under spare_gpu each attempt records it, and only when it loads it.
+    if not spare_gpu:
+        _record_loaded(provider, prov, model)
 
     _rate_limit(prov, sleep_time)
     effective_timeout = _resolve_timeout(prov, timeout)
@@ -196,8 +208,9 @@ def call_ai(
             "a fresh turn."
         )
 
+    send = _sparing_gpu(prov.call, prov, provider, model) if spare_gpu else prov.call
     response, elapsed = _invoke(
-        prov.call, request, provider, model, max_retries, retry_base_delay
+        send, request, provider, model, max_retries, retry_base_delay
     )
     _log.info(
         "call_ai success: provider=%s model=%s elapsed=%.2fs input_tokens=%d output_tokens=%d",
@@ -309,6 +322,57 @@ def _check_tool_choice(
             )
 
 
+def _check_spare_gpu(prov: Any, spare_gpu: bool) -> None:
+    """Refuse a ``spare_gpu`` request that cannot be honoured, before sending it.
+
+    A cloud provider honours it by construction: it loads nothing on this
+    machine. A local one must declare ``SUPPORTS_SPARE_GPU``; without it the
+    model could land on the GPU and evict the caller's, the very thing the
+    flag was asked to prevent.
+
+    Raises:
+        ValueError: If ``spare_gpu`` is not a bool.
+        UnsupportedOperationError: If the provider runs models locally and
+            cannot steer where they load.
+    """
+    if not isinstance(spare_gpu, bool):
+        raise ValueError(f"spare_gpu takes True or False, not {spare_gpu!r}.")
+    if spare_gpu and not getattr(prov, "REMOTE", False) \
+            and not getattr(prov, "SUPPORTS_SPARE_GPU", False):
+        raise UnsupportedOperationError(
+            f"Provider '{prov.provider_name}' cannot steer where a model loads, so "
+            "spare_gpu cannot keep it off the GPU. Leave spare_gpu unset, or use "
+            "a provider that honours it."
+        )
+
+
+def _sparing_gpu(send: Any, prov: Any, provider: str, model: str) -> Any:
+    """Wrap a provider method so that each attempt plans ``spare_gpu`` afresh.
+
+    Planned per attempt rather than once, because a retry may come seconds
+    later and find another state. The model is recorded for release at exit
+    only when the plan loads it: a resident instance reused here belongs to
+    whoever loaded it, and unloading it at this process's exit would evict
+    precisely the model the flag exists to spare.
+
+    Args:
+        send: The bound provider method, ``call`` or ``embed``.
+        prov: The resolved provider.
+        provider: Registry name, for the loaded-model record.
+        model: The model the request is for.
+
+    Returns:
+        A callable taking the request, for ``_invoke()``.
+    """
+    def attempt(request: Any) -> Any:
+        plan = prov._plan_spare_gpu(model)
+        if not plan.reuse:
+            _record_loaded(provider, prov, model)
+        return send(replace(request, spare_gpu=plan))
+
+    return attempt
+
+
 def _rate_limit(prov: Any, sleep_time: int | None) -> None:
     """Sleep once before a request, for rate limiting.
 
@@ -387,6 +451,8 @@ def preload_model(
     keep_alive: str | int | None = None,
     context_size: int | None = None,
     extra_options: dict | None = None,
+    *,
+    spare_gpu: bool = False,
 ) -> None:
     """Pre-load a model into resident memory and register its settings.
 
@@ -433,11 +499,21 @@ def preload_model(
             (e.g. ``{'repeat_penalty': 1.2}``). Merged with any
             previously registered settings and persisted via
             ``configure_provider()``.
+        spare_gpu: ``True`` leaves the local GPU to the models already on
+            it, as in ``call_ai()``. A model already in memory is left exactly
+            as it is and nothing is sent; one that is not is loaded on the CPU
+            when another model holds GPU memory.
+
+    Raises:
+        ValueError: If ``spare_gpu`` is not a bool.
+        UnsupportedOperationError: If ``spare_gpu`` is set and the provider
+            cannot honour it. Raised before anything is registered or sent.
     """
     _log.info(
-        "preload_model('%s', '%s'): keep_alive=%s context_size=%s",
-        provider, model, keep_alive, context_size,
+        "preload_model('%s', '%s'): keep_alive=%s context_size=%s spare_gpu=%s",
+        provider, model, keep_alive, context_size, spare_gpu,
     )
+    _check_spare_gpu(get_provider(provider), spare_gpu)
 
     if context_size is not None or extra_options:
         config_kwargs: dict[str, Any] = {}
@@ -448,7 +524,18 @@ def preload_model(
         configure_provider(provider, **config_kwargs)
 
     prov = get_provider(provider)
-    prov.preload_model(model, keep_alive, context_size=context_size, extra_options=extra_options)
+    kwargs: dict[str, Any] = {"context_size": context_size, "extra_options": extra_options}
+    if spare_gpu:
+        plan = prov._plan_spare_gpu(model)
+        if plan.reuse:
+            _log.info(
+                "preload_model('%s', '%s'): already resident, left as it is (spare_gpu)",
+                provider, model,
+            )
+            return
+        if getattr(prov, "SUPPORTS_SPARE_GPU", False):
+            kwargs["spare_gpu"] = plan
+    prov.preload_model(model, keep_alive, **kwargs)
     _record_loaded(provider, prov, model)
 
 
@@ -459,6 +546,7 @@ def warm_up(
     *,
     keep_alive: str | int | None = None,
     timeout: int | None = None,
+    spare_gpu: bool = False,
 ) -> bool:
     """Pay a provider's one-off costs before the first real call.
 
@@ -511,10 +599,16 @@ def warm_up(
         timeout: Seconds to wait for the warm-up. Defaults to the timeout
             registered for the provider. Useful when a cold model takes longer
             to load than a normal request takes to answer.
+        spare_gpu: ``True`` leaves the local GPU to the models already on
+            it, as in ``call_ai()``. A model already in memory is left exactly
+            as it is and nothing is sent; one that is not is loaded on the CPU
+            when another model holds GPU memory. A value the provider cannot
+            honour is logged and the warm-up skipped, like any other failure.
 
     Returns:
-        True if something was actually warmed up, False if this provider had
-        nothing to do or the warm-up failed.
+        True if something was actually warmed up, or under ``spare_gpu`` the
+        model was already resident; False if this provider had nothing to do
+        or the warm-up failed.
     """
     # Registered here too: a process that only ever calls warm_up() would
     # otherwise leave files uploaded to Google or Anthropic behind on exit.
@@ -522,9 +616,20 @@ def warm_up(
 
     try:
         prov = get_provider(provider)
-        result = prov.warm_up(
-            model, file_paths, keep_alive=keep_alive, timeout=timeout
-        )
+        _check_spare_gpu(prov, spare_gpu)
+        kwargs: dict[str, Any] = {"keep_alive": keep_alive, "timeout": timeout}
+        if spare_gpu:
+            plan = prov._plan_spare_gpu(model)
+            if plan.reuse:
+                # Ready, and not ours to release at exit: nothing is recorded.
+                _log.info(
+                    "Warm-up for provider '%s' model '%s': already resident, "
+                    "left as it is (spare_gpu)", provider, model,
+                )
+                return True
+            if getattr(prov, "SUPPORTS_SPARE_GPU", False):
+                kwargs["spare_gpu"] = plan
+        result = prov.warm_up(model, file_paths, **kwargs)
     except Exception as exc:
         _log.warning("Warm-up failed for provider '%s' (%s): %s", provider, model, exc)
         return False
@@ -558,6 +663,30 @@ def list_models(provider: str, *, timeout: int | None = None) -> list[ModelInfo]
     return get_provider(provider).list_models(timeout=timeout)
 
 
+def list_loaded_models(provider: str, *, timeout: int | None = None) -> list[LoadedModel]:
+    """List the models a provider holds in memory on this machine, and where.
+
+    Queries the provider live, so the answer is the state of the moment and
+    may be stale a second later. A cloud provider holds nothing here and
+    answers ``[]`` without a request. Errors are not swallowed: an empty list
+    would read as "nothing is loaded".
+
+    Args:
+        provider: Provider name.
+        timeout: Seconds to wait. ``None`` uses the provider's configured
+            timeout.
+
+    Returns:
+        One ``LoadedModel`` per resident model.
+
+    Raises:
+        ValueError: If the provider is unknown.
+        UnsupportedOperationError: If the provider runs models locally but
+            cannot report them (``lmstudio``, ``llamacpp``, ``script``).
+    """
+    return get_provider(provider).list_loaded_models(timeout=timeout)
+
+
 def get_embedding(
     provider: str,
     model: str,
@@ -570,6 +699,7 @@ def get_embedding(
     retry_base_delay: float = 5.0,
     sleep_time: int | None = None,
     extra_options: dict | None = None,
+    spare_gpu: bool = False,
 ) -> list[float]:
     """Generate one embedding vector for a text, files, or both.
 
@@ -598,13 +728,16 @@ def get_embedding(
         extra_options: Provider-specific options for this call. On Ollama,
             model options such as ``num_gpu`` go into the request's
             ``options``, and ``keep_alive`` and ``truncate`` into its body.
+        spare_gpu: ``True`` leaves the local GPU to the models already on
+            it, as in ``call_ai()``.
 
     Returns:
         The embedding vector.
 
     Raises:
+        ValueError: If ``spare_gpu`` is not a bool.
         UnsupportedOperationError: If the provider serves no embeddings, or
-            cannot honour ``dimensions``.
+            cannot honour ``dimensions`` or ``spare_gpu``.
         UnsupportedFileError: If a file cannot be embedded by this provider.
         ContextLengthError: If the input is longer than the model's context
             and truncation is off.
@@ -615,7 +748,7 @@ def get_embedding(
     files = normalize_file_paths(file_path)
     return _embed(
         provider, model, [text], files or None, dimensions, timeout,
-        max_retries, retry_base_delay, sleep_time, extra_options, None,
+        max_retries, retry_base_delay, sleep_time, extra_options, None, spare_gpu,
     )[0]
 
 
@@ -631,6 +764,7 @@ def get_embeddings(
     sleep_time: int | None = None,
     extra_options: dict | None = None,
     batch_size: int | None = None,
+    spare_gpu: bool = False,
 ) -> list[list[float]]:
     """Generate one embedding vector per text, in a single request where possible.
 
@@ -653,14 +787,17 @@ def get_embeddings(
         batch_size: Most texts per request. ``None`` sends them all in one.
             Each batch is its own request, retried on its own, so a transient
             failure does not resend the batches already embedded.
+        spare_gpu: ``True`` leaves the local GPU to the models already on
+            it, as in ``call_ai()``, planned again before each request.
 
     Returns:
         One vector per text, in the same order.
 
     Raises:
-        ValueError: If ``batch_size`` is not a positive integer or None.
+        ValueError: If ``batch_size`` is not a positive integer or None, or
+            ``spare_gpu`` is not a bool.
         UnsupportedOperationError: If the provider serves no embeddings, or
-            cannot honour ``dimensions``.
+            cannot honour ``dimensions`` or ``spare_gpu``.
         ContextLengthError: If a text is longer than the model's context and
             truncation is off. Its ``indices`` are the positions in ``texts``
             of the batch that failed.
@@ -672,6 +809,7 @@ def get_embeddings(
     return _embed(
         provider, model, list(texts), None, dimensions, timeout,
         max_retries, retry_base_delay, sleep_time, extra_options, batch_size,
+        spare_gpu,
     )
 
 
@@ -704,6 +842,7 @@ def _embed(
     sleep_time: int | None,
     extra_options: dict | None,
     batch_size: int | None,
+    spare_gpu: bool = False,
 ) -> list[list[float]]:
     """The body shared by get_embedding() and get_embeddings().
 
@@ -725,7 +864,10 @@ def _embed(
     )
 
     prov = get_provider(provider)
-    _record_loaded(provider, prov, model)
+    _check_spare_gpu(prov, spare_gpu)
+    if not spare_gpu:
+        _record_loaded(provider, prov, model)
+    send = _sparing_gpu(prov.embed, prov, provider, model) if spare_gpu else prov.embed
     effective_timeout = _resolve_timeout(prov, timeout)
 
     vectors: list[list[float]] = []
@@ -743,7 +885,7 @@ def _embed(
             first_index=start,
         )
         batch, batch_elapsed = _invoke(
-            prov.embed, request, provider, model, max_retries, retry_base_delay
+            send, request, provider, model, max_retries, retry_base_delay
         )
         vectors.extend(batch)
         elapsed += batch_elapsed

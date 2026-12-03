@@ -160,6 +160,9 @@ class GoogleProvider(BaseProvider):
     # returned inline. Verified live on gemini-2.5-flash, -flash-lite and gemini-3.6-flash.
     SUPPORTS_CODE_EXECUTION: bool = True
 
+    # A cloud endpoint: nothing is loaded on this machine.
+    REMOTE: bool = True
+
     # FunctionCallingConfig(mode="NONE"). Honoured by gemini-2.5-flash(-lite), but
     # after a tool history gemini-3.6-flash still returns a function_call when
     # it wants another tool and the closing prompt does not tell it to answer

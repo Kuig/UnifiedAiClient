@@ -120,6 +120,9 @@ class AnthropicProvider(BaseProvider):
     # later request can reuse. Verified live on claude-haiku-5-5.
     SUPPORTS_CODE_EXECUTION: bool = True
 
+    # A cloud endpoint: nothing is loaded on this machine.
+    REMOTE: bool = True
+
     # tool_choice {"type": "none"}, documented on every current model.
     TOOL_CHOICE_FIELD: bool = True
 

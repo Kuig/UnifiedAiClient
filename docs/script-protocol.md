@@ -125,6 +125,7 @@ The script reads **one JSON object** from stdin. The object contains the followi
 | `web_search` | `bool` | ✅ Yes | Whether the caller let the model search the web. |
 | `code_execution` | `bool` | ✅ Yes | Whether the caller let the model run code in a sandbox. |
 | `tool_choice` | `string` | ✅ Yes | `"auto"`: the model may call any of `tools`. `"none"`: it must not call any, though `tools` is still sent and `messages` may hold earlier calls and results. Never `"none"` together with `web_search: true` or `code_execution: true`. |
+| `spare_gpu` | `bool` | ✅ Yes | Whether the caller asked to leave the local GPU to the models already on it. See section 6. |
 
 All fields are always present. Fields that are not applicable to a given call are sent
 as `null` or their zero/empty value (never omitted). The script must handle `null`
@@ -392,6 +393,7 @@ intentionally minimal:
 | `file_path` | `array[string]` | ❌ No | Files to embed together with `text` into one vector. Present only when the caller passed some. Paths are raw and unfiltered, as in `generate`. |
 | `dimensions` | `int` | ❌ No | The vector size the caller asked for. Present only when set. |
 | `extra_options` | `object` | ❌ No | The options registered via `configure_provider("script", ...)` merged with the call's `extra_options`, the call winning, as in `generate`. Present only when non-empty. |
+| `spare_gpu` | `bool` | ❌ No | `true` when the caller asked to leave the local GPU to the models already on it, as in `generate`. Absent otherwise. |
 
 The optional fields are absent, not null, when unused, so the payload of a plain text
 request is exactly the two fields above. A script that cannot honour `file_path` or
@@ -437,6 +439,7 @@ run first.
 | `file_path` | `array[string]` | ✅ Yes | Files the caller expects to attach later, so the script can read or index them ahead of time. Empty list if none. Never null. |
 | `keep_alive` | `string \| int \| null` | ✅ Yes | How long the caller wants anything loaded here kept resident, or null to let the script decide. Same values and same fallback as in `preload`. |
 | `timeout` | `int` | ✅ Yes | Maximum seconds allowed for the warm-up. |
+| `spare_gpu` | `bool` | ✅ Yes | Whether the caller asked to leave the local GPU to the models already on it, as in `generate`. |
 
 The script path is not sent: the script already knows where it lives.
 
@@ -446,7 +449,8 @@ The script path is not sent: the script already knows where it lives.
     "mode": "warm_up",
     "file_path": ["/home/user/docs/paper.pdf"],
     "keep_alive": -1,
-    "timeout": 300
+    "timeout": 300,
+    "spare_gpu": false
 }
 ```
 
@@ -480,6 +484,7 @@ model should be loaded with.
 | `context_size` | `int \| null` | ✅ Yes | Context window size in tokens, falling back to the registered value, or null. |
 | `extra_options` | `dict \| null` | ✅ Yes | Script-specific settings: the registered ones merged with the call's own, or null. |
 | `timeout` | `int` | ✅ Yes | Maximum seconds allowed for the preload. |
+| `spare_gpu` | `bool` | ✅ Yes | Whether the caller asked to leave the local GPU to the models already on it, as in `generate`. |
 
 **Example input:**
 ```json
@@ -488,7 +493,8 @@ model should be loaded with.
     "keep_alive": "30m",
     "context_size": 8000,
     "extra_options": null,
-    "timeout": 300
+    "timeout": 300,
+    "spare_gpu": false
 }
 ```
 
@@ -615,6 +621,13 @@ The following fields are passed for completeness but many scripts will not use t
   rather than answering as though you had read it.
 - `temperature`: A hint for output randomness, or null to use the script's own default.
   Deterministic scripts may ignore it. A script doing arithmetic on it must handle null.
+- `spare_gpu`: Scripts that load no model on a local GPU may ignore it. A script that
+  relays to a local server through this library can pass it on to `call_ai()` unchanged,
+  which applies the rule of [Sharing the GPU with a caller](warm-up.md#sharing-the-gpu-with-a-caller).
+  A script that loads models itself should do the same: reuse a model already in memory
+  as it is, and load a new one on the CPU while another model holds the GPU. Such a
+  script must not release, on `unload`, a model it found already loaded: that model
+  belongs to someone else.
 
 ---
 

@@ -66,10 +66,12 @@ rest accept the argument and ignore it.
 Note that the residency timer is an idle countdown that starts when a request *finishes*,
 not a budget for the request. A model serving a call is never evicted mid-wait.
 
-On Ollama every request resets that timer to whatever it carries, and a request carrying
-no `keep_alive` resets it to the server default. A `keep_alive=-1` passed only to
-`warm_up()` therefore lasts until the first `call_ai()` that sends none. To pin a model
-for the whole session, register the value instead:
+On Ollama every request resets that timer to whatever it carries. A request carrying no
+`keep_alive` leaves the timer of a model already loaded as it was, and gives a model it
+loads the server default (verified on 0.40.19). A `keep_alive=-1` passed only to
+`warm_up()` therefore lasts until the first `call_ai()` that sends another value, which
+any value registered through `configure_provider()` is. To pin a model for the whole
+session, register the value instead:
 
 ```python
 configure_provider("ollama", keep_alive=-1)
@@ -150,6 +152,90 @@ the process for the minutes a generation timeout allows.
 | What it does | Pins a model in resident memory | Prepares the whole channel: client, connection, authentication, and on Google and Anthropic the uploaded files | Releases a resident model |
 | Where it works | Ollama, and scripts that implement it | Every provider | Ollama, and scripts that implement it |
 | Also does | Registers `context_size` / `extra_options` for later calls | Nothing persistent beyond the warmed resources | Drops the model from the set `cleanup()` drains |
+
+## Sharing the GPU with a caller
+
+A tool built on this library may itself be called by a model running on the same Ollama
+server, on the same GPU. Loading the tool's own model there can evict the caller's, which
+then has to reload, or exhaust the VRAM. `spare_gpu=True` asks for the opposite, call by
+call:
+
+```python
+from unified_ai_client import call_ai, warm_up
+
+warm_up("ollama", "gemma4:e2b", spare_gpu=True)
+response = call_ai("ollama", "gemma4:e2b", "Summarize this.", spare_gpu=True)
+```
+
+`call_ai()`, `get_embedding()`, `get_embeddings()`, `warm_up()` and `preload_model()` all
+take it. It is an argument rather than a setting because the state of the GPU changes from
+one call to the next. Before each attempt, retries included, the library reads `/api/ps`
+and picks one of three outcomes:
+
+| The requested model is | What is sent |
+|---|---|
+| Already in memory, on the GPU or the CPU | No load option (`num_gpu`, `num_batch`, `num_thread`, ...), the resident `num_ctx` back, no `keep_alive`: the instance is used where it is, as it is |
+| Not in memory, while another model holds GPU memory | `num_gpu: 0`, so it loads on the CPU only |
+| Not in memory, with nothing on the GPU | A normal load, since there is nobody to evict |
+
+The first row is what keeps the caller's model in place when the tool asks for the same
+one. Ollama reloads a model when a request differs from the loaded instance on any load
+option, so the tool's own `context_size`, registered or per call, gives way to the
+resident one, with a warning when they differ. Leaving `num_gpu` unset lets the server
+serve the request wherever the instance sits, and leaving `keep_alive` out keeps the
+caller's residency. A tag built on the same weights as a resident model (a custom
+Modelfile over it) is served by that same instance, so it is reused too.
+
+A model reused this way is not recorded for release, so `cleanup()` at the tool's exit
+leaves it loaded. `warm_up()` and `preload_model()` send nothing at all for a resident
+model, and `warm_up()` returns `True`, since the model is ready.
+
+| Provider | `spare_gpu=True` |
+|---|---|
+| `ollama` | Planned as above |
+| `script` | Forwarded as the `spare_gpu` field, for the script to act on ([script protocol](script-protocol.md)) |
+| `google`, `anthropic`, `openai`, `mistral`, `cohere`, `meta`, `groq`, `xai` | Honoured by doing nothing: no model loads on this machine |
+| `lmstudio`, `llamacpp` | Refused with `UnsupportedOperationError` before anything is sent: their loads cannot be steered per request |
+
+A cloud provider pointed at a local server through `url` (`openai` in front of vLLM, say)
+is still treated as cloud.
+
+Some limits are out of reach of a request:
+
+- The state is read just before the request, not with it. If the model is unloaded in
+  that window of one local round trip, the reuse reloads it with the default placement; if
+  another process loads it meanwhile, `num_gpu: 0` moves it to the CPU.
+- Ollama does not report free VRAM, so a GPU with room for both models still sends the
+  tool's to the CPU.
+- `OLLAMA_MAX_LOADED_MODELS` still applies: once it is reached, even a CPU load evicts the
+  least recently used model.
+- A caller whose model had expired, asking for it again without a `num_gpu` of its own,
+  finds the tool's CPU instance and runs there.
+- `/api/ps` does not report the `num_batch` or `num_thread` a model was loaded with. A
+  reuse leaves them out, which reloads the model if the caller had changed them.
+- With `OLLAMA_NUM_PARALLEL=1`, a sub-task on the caller's own model replaces the caller's
+  prompt cache, so the caller's next turn processes its prompt again.
+- Without `spare_gpu` nothing changes: a tool that uses its caller's model unloads it at
+  exit, like any model it used.
+
+### Which models are loaded
+
+`list_loaded_models()` reports what a provider holds in memory and where. It is what a
+tool needs to offer "use the model my caller is using":
+
+```python
+from unified_ai_client import list_loaded_models
+
+for m in list_loaded_models("ollama"):
+    print(m.id, m.placement, m.context_length, m.expires_at)
+```
+
+`placement` is `"gpu"`, `"cpu"` or `"split"`. Cloud providers answer `[]`, and `lmstudio`,
+`llamacpp` and `script` raise `UnsupportedOperationError`, since they hold models this
+library cannot see. The server does not know which loaded model belongs to the caller. A
+reasonable guess is the chat model on the GPU with the latest `expires_at`, leaving out
+the embedding models that `list_models()` marks. Calling it with `spare_gpu=True` then
+reuses that instance as it is.
 
 ## Cleanup
 

@@ -28,9 +28,9 @@ provider speaks HTTP through `urllib` from the standard library.
 ```
 unified_ai_client/
 ├── __init__.py           # Public API exports
-├── client.py             # call_ai(), get_embedding(s)(), warm_up(), preload_model() facade
+├── client.py             # call_ai(), get_embedding(s)(), warm_up(), preload_model(), list_*models() facade
 ├── registry.py           # get_provider(), configure_provider(), list_providers(), cleanup(), the four registries
-├── models.py             # AiRequest, EmbeddingRequest, AiResponse, ProviderConfig dataclasses
+├── models.py             # AiRequest, EmbeddingRequest, AiResponse, LoadedModel, ProviderConfig dataclasses
 ├── file_utils.py         # classify_file, validate_files, encode_file_base64, ...
 ├── exceptions.py         # NonRetryableError and its family, ProviderHttpError, ContextLengthError, ModelRefusalError
 ├── config.py             # load_secrets(), load_config() (utility)
@@ -41,7 +41,7 @@ unified_ai_client/
 └── providers/
     ├── base.py           # BaseProvider ABC
     ├── google.py         # Google AI (Gemini): upload caching, thinking, cleanup
-    ├── ollama.py         # Ollama: urllib, images[], context_size
+    ├── ollama.py         # Ollama: urllib, images[], context_size, /api/ps and spare_gpu
     ├── openai_compat.py  # Base for OpenAI-compatible APIs
     ├── openai.py         # OpenAI: native PDF blocks, embedding dimensions
     ├── anthropic.py      # Anthropic: urllib, Files API uploads, thinking, cleanup
@@ -281,6 +281,13 @@ on the next call: Claude's signed thinking blocks and Gemini 3's thought signatu
 required back on a tool loop, and no canonical field can carry them. Another adapter
 ignores the state and reads the canonical fields, so a history stays portable.
 
+**A model this process did not load is never released by it.** Under `spare_gpu`, a
+model already in memory is reused as it is, and it is not recorded for `cleanup()`: it
+belongs to whoever loaded it, typically the caller of the tool this library runs in, and
+unloading it at exit would evict exactly the model the flag exists to spare. The decision
+is taken again before each attempt, in `client.py`, which alone touches the registry; the
+adapter only translates the plan into its request.
+
 **Only the Google adapter imports an SDK.** Every other provider uses `urllib`. The
 absence of a dependency tree is the library's main selling point, so a new provider that
 needs a vendor SDK needs a conversation first.
@@ -311,7 +318,8 @@ read, and `cleanup()` deletes them to free cloud quota, together with the files 
 code execution produced. An Anthropic file never expires on its own, so there the deletion
 is the only thing that frees it. Ollama and scripts hold a local model in
 memory: `call_ai()`, `warm_up()`, `preload_model()` and the embedding functions record what they
-loaded, and `cleanup()` unloads it to free VRAM. Cleanup is registered with `atexit` on the
+loaded (under `spare_gpu`, only what they really loaded), and `cleanup()` unloads it to
+free VRAM. Cleanup is registered with `atexit` on the
 first of those calls, so a process that warms up and then crashes still releases both. That
 `atexit` guarantee is what makes an indefinite residency a policy rather than a leak: the
 caller can pin a model for as long as it needs one, because normal exit, an unhandled

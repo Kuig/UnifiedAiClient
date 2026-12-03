@@ -31,6 +31,11 @@ def call_ai(
     extra_options: dict | None = None,
     tools: list[ToolDefinition] | None = None,
     tool_results: list[ToolResult] | None = None,
+    logprobs: int | None = None,
+    web_search: bool = False,
+    code_execution: bool = False,
+    tool_choice: str = "auto",
+    spare_gpu: bool = False,
 ) -> AiResponse:
 ```
 
@@ -59,6 +64,7 @@ def call_ai(
 | `logprobs` | `int \| None` | `None` | Token log probabilities: `0` for each generated token, `1` to `20` for that many alternatives as well. Refused before sending (`ValueError` out of range, `UnsupportedOperationError` on a provider without them). See [Token Log Probabilities](logprobs.md). |
 | `web_search` | `bool` | `False` | Lets the model search the web through the provider's own search tool; the searches and sources come back in `AiResponse.grounding`. Refused before sending (`ValueError` for a non-bool, `UnsupportedOperationError` on a provider without one). See [Web Search](web-search.md). |
 | `code_execution` | `bool` | `False` | Lets the model run code in the provider's own sandbox, within the same call; the code, its output and the files it produced come back in `AiResponse.code_execution`. Nothing runs on this machine. Refused before sending (`ValueError` for a non-bool, `UnsupportedOperationError` on a provider without one). See [Code Execution](code-execution.md). |
+| `spare_gpu` | `bool` | `False` | Leaves the local GPU to the models already on it, for a tool whose caller may be a model on the same GPU. A model already in memory is used where it is, with its own load options and residency, and is not unloaded by `cleanup()`; one that is not is loaded on the CPU when another model holds GPU memory, normally otherwise. Planned again before each attempt. A cloud provider honours it by doing nothing; `lmstudio` and `llamacpp` refuse it before sending (`UnsupportedOperationError`). See [Sharing the GPU with a caller](warm-up.md#sharing-the-gpu-with-a-caller). |
 
 A timeout is a retryable failure like any other, so the same request is sent again up to
 `max_retries` times with exponential backoff. A call that keeps timing out therefore occupies
@@ -111,6 +117,7 @@ def get_embedding(
     retry_base_delay: float = 5.0,
     sleep_time: int | None = None,
     extra_options: dict | None = None,
+    spare_gpu: bool = False,
 ) -> list[float]:
 ```
 
@@ -126,6 +133,7 @@ def get_embedding(
 | `retry_base_delay` | `float` | `5.0` | Initial backoff delay in seconds. |
 | `sleep_time` | `int \| None` | `None` | Seconds to sleep before the request, once. Falls back to the configured value. |
 | `extra_options` | `dict \| None` | `None` | Provider-specific options for this call, such as `{"task_type": "RETRIEVAL_QUERY"}` on `gemini-embedding-001` or `{"truncate": False}` on Ollama. On Ollama, model options such as `num_gpu` go into the request's `options` (`context_size` as `num_ctx`), and `keep_alive` and `truncate` into its body. On Ollama and the OpenAI-compatible providers only these call-time model options are sent, not the configured ones, which are written for chat. Elsewhere the rule of `call_ai()` applies: a key this library does not define is forwarded to the endpoint as it is, and one it defines for another provider (`keep_alive` on `openai`) is dropped with a `DEBUG` log. `google` reads only `task_type` and `output_dimensionality`; `script` receives the whole dict. |
+| `spare_gpu` | `bool` | `False` | As in `call_ai()`: the embedding model is reused where it is if resident, otherwise loaded on the CPU when another model holds GPU memory. |
 
 | Provider | Endpoint | Media | `dimensions` |
 |---|---|---|---|
@@ -144,7 +152,7 @@ a model documented as an embedding model, and a media-capable one for files. Not
 **Returns:** the vector as a `list[float]`.
 
 **Raises:** [`UnsupportedOperationError`](#unsupportedoperationerror) on a provider that
-serves no embeddings, or for `dimensions` where it cannot be honoured.
+serves no embeddings, or for `dimensions` or `spare_gpu` where it cannot be honoured.
 [`UnsupportedFileError`](#unsupportedfileerror) for a file the provider cannot embed.
 [`ContextLengthError`](#contextlengtherror) for an input longer than the model's context
 when truncation is off. [`EmptyResponseError`](#emptyresponseerror) if the provider
@@ -171,6 +179,7 @@ def get_embeddings(
     sleep_time: int | None = None,
     extra_options: dict | None = None,
     batch_size: int | None = None,
+    spare_gpu: bool = False,
 ) -> list[list[float]]:
 ```
 
@@ -186,7 +195,9 @@ An empty list returns `[]` without sending anything.
 An Ollama embedding model can run on the CPU, leaving the GPU to a chat model, with
 `num_gpu` set to `0` on every call. Registering it via `configure_provider()` instead would
 move the chat model to the CPU too. A short `keep_alive` frees the memory soon after, and
-`truncate: False` turns Ollama's silent truncation of an over-long input into an error:
+`truncate: False` turns Ollama's silent truncation of an over-long input into an error.
+`spare_gpu=True` is the adaptive alternative to a fixed `num_gpu`, planned before each
+batch: the CPU only when another model holds GPU memory.
 
 ```python
 from unified_ai_client import ContextLengthError, get_embeddings
@@ -218,6 +229,7 @@ def warm_up(
     *,
     keep_alive: str | int | None = None,
     timeout: int | None = None,
+    spare_gpu: bool = False,
 ) -> bool:
 ```
 
@@ -228,9 +240,10 @@ def warm_up(
 | `file_paths` | `str \| list[str] \| None` | `None` | Files to upload ahead of time. Used only by providers with a remote file store (`google`, `anthropic`) and by scripts that act on it. Ignored elsewhere. |
 | `keep_alive` | `str \| int \| None` | `None` | How long the model stays resident once loaded. `None` uses whatever `configure_provider()` registered, so a warm-up and the calls after it agree. Values as in `preload_model`. Honoured by `ollama` and `script`. |
 | `timeout` | `int \| None` | `None` | Seconds to wait for the warm-up. `None` uses the provider's configured timeout. Useful when a cold model takes longer to load than a normal request takes to answer. Ignored by `google`, whose SDK calls take no per-call timeout here. |
+| `spare_gpu` | `bool` | `False` | As in `call_ai()`. A model already in memory is left exactly as it is and nothing is sent; one that is not is loaded on the CPU when another model holds GPU memory. A provider that cannot honour it is logged and skipped, like any failed warm-up. |
 
-**Returns:** `True` if something was actually warmed up, `False` if the provider had
-nothing to do or the warm-up failed.
+**Returns:** `True` if something was actually warmed up, or under `spare_gpu` the model
+was already resident; `False` if the provider had nothing to do or the warm-up failed.
 
 ### `preload_model`
 
@@ -245,6 +258,8 @@ def preload_model(
     keep_alive: str | int | None = None,
     context_size: int | None = None,
     extra_options: dict | None = None,
+    *,
+    spare_gpu: bool = False,
 ) -> None:
 ```
 
@@ -255,6 +270,7 @@ def preload_model(
 | `keep_alive` | `str \| int \| None` | `None` | How long the model stays resident. A number is seconds, `0` unloads it once idle, `-1` keeps it resident indefinitely; a string is a Go duration such as `"15m"` or `"1h"`. `None` uses whatever `configure_provider()` registered, the value later calls send too, and when nothing was registered leaves the server's own default in place. Honoured by `ollama` and `script`, ignored elsewhere. Unlike the two below, an explicit value is not persisted via `configure_provider()`, being a property of the request rather than of the provider. |
 | `context_size` | `int \| None` | `None` | Context window in tokens, mapped to `num_ctx`. Registered so it persists across calls. Pass it here rather than per-call to stop Ollama reloading the model with a different window mid-session. |
 | `extra_options` | `dict \| None` | `None` | Further provider-specific settings, for example `{"repeat_penalty": 1.2}`. Merged with anything already registered. |
+| `spare_gpu` | `bool` | `False` | As in `warm_up()`: nothing is sent for a model already in memory, and one that is not is loaded on the CPU when another model holds GPU memory. Refused before anything is registered or sent on a provider that cannot honour it (`UnsupportedOperationError`). |
 
 The residency timer is an idle countdown that starts when a request *finishes*, not a
 budget for the request: a model serving a call is never evicted mid-wait.
@@ -414,6 +430,38 @@ from unified_ai_client import list_models
 for m in list_models("ollama"):
     if m.tool_use and m.reasoning:
         print(m.id, m.context_length)
+```
+
+### `list_loaded_models`
+
+Lists the models a provider holds in memory on this machine, and where, queried live. The
+answer is the state of the moment; it may be stale a second later.
+
+```python
+def list_loaded_models(provider: str, *, timeout: int | None = None) -> list[LoadedModel]:
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `provider` | `str` | required | Provider name, for example `"ollama"`. |
+| `timeout` | `int \| None` | `None` | Seconds to wait. `None` uses the provider's configured timeout. |
+
+**Returns:** one [`LoadedModel`](#loadedmodel) per resident model.
+
+| Provider | Answer |
+|---|---|
+| `ollama` | `GET /api/ps` |
+| `google`, `anthropic`, `openai`, `mistral`, `cohere`, `meta`, `groq`, `xai` | `[]` without a request: a cloud provider holds nothing on this machine |
+| `lmstudio`, `llamacpp`, `script` | `UnsupportedOperationError`: they run models locally that this library cannot see, so `[]` would be a false answer |
+
+**Raises:** `ValueError` for an unknown provider, `UnsupportedOperationError` as above,
+and the usual HTTP and connection errors, never turned into an empty list.
+
+```python
+from unified_ai_client import list_loaded_models
+
+for m in list_loaded_models("ollama"):
+    print(m.id, m.placement, m.context_length, m.expires_at)
 ```
 
 ### `silence_sdks`
@@ -771,6 +819,24 @@ as unsupported.
 | `embeddings` | `bool \| None` | `None` | Whether it is an embedding model. |
 | `context_length` | `int \| None` | `None` | Context window in tokens. |
 
+### `LoadedModel`
+
+One resident model, as returned by [`list_loaded_models`](#list_loaded_models). Frozen.
+Every field after `provider` is `None` when the server does not report it.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `id` | `str` | required | Model identifier with its tag, the value to pass as `model=`. A tag built on the same weights is served by this same instance, listed under the name it was loaded with. |
+| `provider` | `str` | required | Registry name of the provider holding it. |
+| `size` | `int \| None` | `None` | Memory it occupies, in bytes. |
+| `vram` | `int \| None` | `None` | The part of `size` in GPU memory, in bytes. `0` on the CPU. |
+| `context_length` | `int \| None` | `None` | The context window it was loaded with, in tokens. |
+| `expires_at` | `datetime \| None` | `None` | When it is released unless a request reaches it first, timezone-aware. Centuries away under `keep_alive=-1`. |
+| `digest` | `str \| None` | `None` | Digest of the tag it was loaded under. |
+
+The property `placement` derives where it sits: `"gpu"`, `"cpu"`, `"split"` across both,
+or `None` when the sizes are unknown.
+
 ### `AiRequest`
 
 The normalised request handed to a provider adapter. Built by `call_ai()` from its own
@@ -791,13 +857,20 @@ extensions of a class its endpoint decodes (empty: all of them), `SUPPORTS_LOGPR
 `call_ai(code_execution=True)`, `TOOL_CHOICE_FIELD` whether it translates
 `call_ai(tool_choice="none")` into the endpoint's own control (when False, `call_ai()`
 leaves the tool definitions out instead), `SUPPORTS_UNLOAD` whether it holds
-a model resident at all, and `SUPPORTS_EMBEDDINGS` whether `embed()` is implemented.
+a model resident at all, `SUPPORTS_EMBEDDINGS` whether `embed()` is implemented, `REMOTE`
+whether its models run somewhere other than this machine (a cloud endpoint), and
+`SUPPORTS_SPARE_GPU` whether a local adapter acts on `spare_gpu=True` (a `REMOTE` one
+honours it without the flag, and one with the flag also accepts a `spare_gpu` keyword on
+`warm_up()` and `preload_model()`).
 
 `call()` is the only abstract method. `preload_model()`, `warm_up()`, `unload_model()`,
-`cleanup()`, `list_models()`, `embed()` and `get_embedding()` are concrete, because "nothing
+`cleanup()`, `list_models()`, `list_loaded_models()`, `embed()` and `get_embedding()` are
+concrete, because "nothing
 to load", "nothing to warm up", "nothing to release" and "cannot enumerate" are valid
 answers, and an adapter written before any of these hooks existed keeps working unchanged.
-The default `list_models()` raises `NotImplementedError`; the default `embed()` raises
+The default `list_models()` raises `NotImplementedError`; the default
+`list_loaded_models()` returns `[]` when `REMOTE` and raises `UnsupportedOperationError`
+otherwise; the default `embed()` raises
 `UnsupportedOperationError`, unless the adapter overrides the older
 `get_embedding(model, text)`, in which case it is served through that, one text at a time.
 

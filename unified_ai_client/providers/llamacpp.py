@@ -35,6 +35,9 @@ class LlamaCppProvider(OpenAiCompatProvider):
     # warming up has to send a completion rather than the inherited metadata GET.
     LAZY_MODEL_LOAD: bool = True
 
+    # Serves from this machine, without a placement control a request can set.
+    REMOTE: bool = False
+
     def _reasoning_payload(self, thinking: bool | str, model: str) -> dict[str, Any]:
         """Turn thinking on or off through both of llama-server's controls.
 

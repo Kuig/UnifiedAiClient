@@ -116,7 +116,13 @@ only when the endpoint has a search tool a request can switch on, overriding
 when the endpoint runs code in a sandbox of its own that a request can switch on. Set `TOOL_CHOICE_FIELD` to True only
 when the adapter sends the endpoint's own control for `tool_choice="none"`; it is inherited
 True on an OpenAI-compatible one, so set it False there if the endpoint lacks
-`tool_choice: "none"`, and `call_ai()` leaves the tool definitions out instead. For a local server, set `PROBE_PATH` to a cheap GET path,
+`tool_choice: "none"`, and `call_ai()` leaves the tool definitions out instead. `REMOTE`
+says whether the models run somewhere other than this machine: inherited True on an
+OpenAI-compatible adapter, so a local server sets it False, and a test keeps it in step
+with the secrets key in `_PROVIDER_SPECS`. A local adapter sets `SUPPORTS_SPARE_GPU` only
+when it can steer where a model loads per request, and then implements
+`_plan_spare_gpu()`, `list_loaded_models()` and a `spare_gpu` keyword on `warm_up()` and
+`preload_model()`. For a local server, set `PROBE_PATH` to a cheap GET path,
 which is how `list_providers()` tells that it is running. Override `list_models()` if the
 endpoint can enumerate its models, setting a `ModelInfo` capability only when the endpoint
 reports it and leaving it `None` otherwise.

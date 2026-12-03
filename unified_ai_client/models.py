@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 DEFAULT_TIMEOUT = 300
@@ -303,6 +304,66 @@ class ModelInfo:
     context_length: int | None = None
 
 
+@dataclass(frozen=True)
+class LoadedModel:
+    """A model a local provider holds in memory, as returned by ``list_loaded_models()``.
+
+    Every field the server does not report is ``None``, as on ``ModelInfo``.
+
+    Attributes:
+        id: Model identifier with its tag, the value to pass as ``model=``.
+        provider: Registry name of the provider holding it.
+        size: Memory the loaded model occupies, in bytes.
+        vram: The part of ``size`` held in GPU memory, in bytes.
+        context_length: The context window it was loaded with, in tokens.
+        expires_at: When it will be released if no request reaches it first,
+            timezone-aware. A model loaded with ``keep_alive=-1`` reports a
+            date centuries away.
+        digest: The model's digest, shared by every tag of the same model.
+    """
+    id: str
+    provider: str
+    size: int | None = None
+    vram: int | None = None
+    context_length: int | None = None
+    expires_at: datetime | None = None
+    digest: str | None = None
+
+    @property
+    def placement(self) -> str | None:
+        """Where the model sits: ``"gpu"``, ``"cpu"``, ``"split"`` across both, or ``None``.
+
+        ``None`` when the server reported neither size, or a size of zero.
+        """
+        if self.size is None or self.vram is None or self.size <= 0:
+            return None
+        if self.vram <= 0:
+            return "cpu"
+        if self.vram >= self.size:
+            return "gpu"
+        return "split"
+
+
+@dataclass(frozen=True)
+class GpuPlan:
+    """How one request with ``spare_gpu=True`` treats the local GPU. Internal.
+
+    Built by ``BaseProvider._plan_spare_gpu()`` right before each attempt and
+    carried on the request, so the adapter only translates it.
+
+    Attributes:
+        reuse: The model is already resident: send nothing that would make
+            the server reload or move it (load options, ``keep_alive``).
+        cpu: The model is not resident and another one holds GPU memory: load
+            it on the CPU only.
+        context_length: With ``reuse``, the resident instance's context window,
+            sent back unchanged so the server does not reload it.
+    """
+    reuse: bool = False
+    cpu: bool = False
+    context_length: int | None = None
+
+
 @dataclass
 class AiRequest:
     """Internal request object passed to provider adapters.
@@ -363,6 +424,8 @@ class AiRequest:
             ``call_ai()``, which also leaves ``tools`` out for a provider
             without ``TOOL_CHOICE_FIELD``, so an adapter only ever reads it
             when it translates the value itself.
+        spare_gpu: ``None`` unless the call asked for ``spare_gpu=True``;
+            then the plan ``call_ai()`` built for this attempt.
     """
     provider: str
     model: str
@@ -385,6 +448,7 @@ class AiRequest:
     web_search: bool = False
     code_execution: bool = False
     tool_choice: str = "auto"
+    spare_gpu: GpuPlan | None = None
 
 
 @dataclass
@@ -411,6 +475,8 @@ class EmbeddingRequest:
         first_index: Position of ``inputs[0]`` in the list the caller passed,
             non-zero when ``get_embeddings()`` split it into batches. Only
             read to report which inputs a failure concerns.
+        spare_gpu: ``None`` unless the call asked for ``spare_gpu=True``;
+            then the plan built for this attempt, as on ``AiRequest``.
     """
     provider: str
     model: str
@@ -420,6 +486,7 @@ class EmbeddingRequest:
     timeout: int | None = None
     extra_options: dict | None = None
     first_index: int = 0
+    spare_gpu: GpuPlan | None = None
 
 
 @dataclass

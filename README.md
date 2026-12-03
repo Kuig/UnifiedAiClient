@@ -208,13 +208,13 @@ warm_up("google", "gemini-3.8-flash", file_paths=["paper.pdf"])
 configure_provider("ollama", keep_alive=-1)      # every request keeps it resident
 warm_up("ollama", "gemma4:12b")                  # load it into VRAM now
 unload_model("ollama", "gemma4:12b")             # release it
+warm_up("ollama", "gemma4:e2b", spare_gpu=True)  # leave the GPU to models already on it
 ```
 
-`warm_up()` works on every provider and never raises. Where a model stays resident,
-`keep_alive` sets how long and `unload_model()` releases it early. `cleanup()` deletes
-remote uploads and unloads resident models; it is registered with `atexit` on first use, so
-it runs after an unhandled exception or a Ctrl+C too, and you normally never call it. All
-of these, and `preload_model()`, are in [docs/warm-up.md](docs/warm-up.md).
+`warm_up()` works on every provider and never raises. `keep_alive` sets how long a model
+stays resident, `unload_model()` releases it early, and `cleanup()` frees what is left at
+exit, even after a crash. `spare_gpu=True` keeps a tool called by a local model from
+evicting it. All of these are in [docs/warm-up.md](docs/warm-up.md), with `preload_model()`.
 
 ### Text Embeddings
 

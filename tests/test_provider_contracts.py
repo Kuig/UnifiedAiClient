@@ -4456,6 +4456,105 @@ class TestCodeExecutionSupportMatrix(unittest.TestCase):
                 )
 
 
+class TestSpareGpuSupportMatrix(unittest.TestCase):
+    """Which providers honour spare_gpu, against explicit tables.
+
+    ``SUPPORTS_SPARE_GPU`` is True only where the adapter steers a local load
+    (``ollama``) or hands the flag on (``script``). A ``REMOTE`` provider honours
+    the flag without it, loading nothing on this machine; ``lmstudio`` and
+    ``llamacpp`` run models locally with no per-request placement control this
+    library has verified, so they are refused.
+    """
+
+    _SUPPORTS_SPARE_GPU = {
+        "ollama": True, "script": True,
+        "google": False, "anthropic": False, "openai": False, "mistral": False,
+        "cohere": False, "meta": False, "groq": False, "xai": False,
+        "lmstudio": False, "llamacpp": False,
+    }
+
+    _HONOURED = {
+        "ollama": True, "script": True,
+        "google": True, "anthropic": True, "openai": True, "mistral": True,
+        "cohere": True, "meta": True, "groq": True, "xai": True,
+        "lmstudio": False, "llamacpp": False,
+    }
+
+    def test_tables_cover_every_registered_provider(self) -> None:
+        self.assertEqual(set(self._SUPPORTS_SPARE_GPU), set(_PROVIDER_CLASSES))
+        self.assertEqual(set(self._HONOURED), set(_PROVIDER_CLASSES))
+
+    def test_declared_support_matches_the_table(self) -> None:
+        for name, expected in self._SUPPORTS_SPARE_GPU.items():
+            with self.subTest(provider=name):
+                self.assertIs(_provider_class_by_name(name).SUPPORTS_SPARE_GPU, expected)
+
+    def test_the_check_accepts_and_refuses_as_tabled(self) -> None:
+        from unified_ai_client.client import _check_spare_gpu
+        from unified_ai_client.exceptions import UnsupportedOperationError
+
+        for name, honoured in self._HONOURED.items():
+            cls = _provider_class_by_name(name)
+            prov = cls.__new__(cls)
+            with self.subTest(provider=name):
+                _check_spare_gpu(prov, False)
+                if honoured:
+                    _check_spare_gpu(prov, True)
+                else:
+                    with self.assertRaises(UnsupportedOperationError):
+                        _check_spare_gpu(prov, True)
+
+
+class TestLoadedModelsSupportMatrix(unittest.TestCase):
+    """What list_loaded_models() answers per provider, against an explicit table.
+
+    ``"query"`` asks the server, ``"empty"`` is the true answer of a provider
+    that holds nothing on this machine, ``"refused"`` is a local provider that
+    cannot say, for which an empty list would be a false answer.
+    """
+
+    _LISTING = {
+        "ollama": "query",
+        "google": "empty", "anthropic": "empty", "openai": "empty",
+        "mistral": "empty", "cohere": "empty", "meta": "empty", "groq": "empty",
+        "xai": "empty",
+        "lmstudio": "refused", "llamacpp": "refused", "script": "refused",
+    }
+
+    def test_table_covers_every_registered_provider(self) -> None:
+        self.assertEqual(set(self._LISTING), set(_PROVIDER_CLASSES))
+
+    def test_remote_agrees_with_list_providers(self) -> None:
+        """REMOTE and the `local` of list_providers() are one notion, two places."""
+        from unified_ai_client.registry import _PROVIDER_SPECS
+
+        for name in _PROVIDER_CLASSES:
+            with self.subTest(provider=name):
+                self.assertIs(
+                    _provider_class_by_name(name).REMOTE,
+                    _PROVIDER_SPECS[name].api_key_name is not None,
+                )
+
+    def test_each_provider_answers_as_tabled(self) -> None:
+        from unified_ai_client.exceptions import UnsupportedOperationError
+        from unified_ai_client.providers.base import BaseProvider
+
+        for name, expected in self._LISTING.items():
+            cls = _provider_class_by_name(name)
+            with self.subTest(provider=name):
+                if expected == "query":
+                    self.assertIsNot(
+                        cls.list_loaded_models, BaseProvider.list_loaded_models
+                    )
+                    continue
+                prov = cls.__new__(cls)
+                if expected == "empty":
+                    self.assertEqual(prov.list_loaded_models(), [])
+                else:
+                    with self.assertRaises(UnsupportedOperationError):
+                        prov.list_loaded_models()
+
+
 class TestCodeExecution(ProviderRegistryIsolation):
     """call_ai(code_execution=True) on the wire and back, per adapter."""
 

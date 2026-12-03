@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from unified_ai_client.exceptions import (
@@ -17,6 +19,8 @@ from unified_ai_client.models import (
     AiRequest,
     AiResponse,
     EmbeddingRequest,
+    GpuPlan,
+    LoadedModel,
     ModelInfo,
     ProviderConfig,
     TokenLogprob,
@@ -29,6 +33,25 @@ _log = logging.getLogger("unified_ai_client.providers.ollama")
 # An unload queues behind any generation already running, so it gets its own
 # short deadline rather than the provider timeout, which is usually minutes.
 _UNLOAD_TIMEOUT: int = 30
+
+# /api/ps reads the scheduler's own table and does not queue behind a
+# generation, so it gets a short deadline of its own.
+_PS_TIMEOUT: int = 10
+
+# The load options of a resident instance: the fields of api.Runner in ollama's
+# api/types.go. The scheduler reloads the model when a request differs from the
+# instance on any of them (server/sched.go, reloadReason), with one exception
+# spare_gpu relies on: a request that leaves num_gpu unset matches any placement.
+_RUNNER_OPTIONS: frozenset[str] = frozenset({
+    "num_ctx", "num_batch", "num_gpu", "main_gpu", "use_mmap", "num_thread",
+    "draft_num_predict",
+})
+
+# /api/ps reports nanoseconds, which datetime.fromisoformat() refuses before 3.11.
+_FRACTION = re.compile(r"\.(\d+)")
+
+# The blobs a model is built from, as /api/show lists them in its Modelfile.
+_FROM_LINE = re.compile(r"^FROM\s+(\S.*?)\s*$", re.MULTILINE)
 
 _TRANSLATED_OPTIONS: dict[str, str] = {
     "context_size": "num_ctx",
@@ -101,6 +124,82 @@ def _is_model_option(key: str) -> bool:
     return key not in _TOP_LEVEL_FIELDS and key not in BaseProvider._LIBRARY_OPTION_KEYS
 
 
+def _model_key(name: str) -> str:
+    """A model name as the server lists it: lower case, ``:latest`` when untagged."""
+    key = name.strip().lower()
+    if ":" not in key.rsplit("/", 1)[-1]:
+        key += ":latest"
+    return key
+
+
+def _positive_int(value: Any) -> int | None:
+    """An integer field of a server reply, or None when absent or not positive."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _parse_time(value: Any) -> datetime | None:
+    """A timestamp of a server reply as an aware datetime, or None if unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = _FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], value.strip())
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _reuses(plan: GpuPlan | None) -> bool:
+    """Whether a request reuses a resident instance, and must leave it as it is."""
+    return plan is not None and plan.reuse
+
+
+def _apply_spare_gpu(options: dict[str, Any], plan: GpuPlan | None) -> None:
+    """Apply a ``spare_gpu`` plan to a model ``options`` block, in place.
+
+    Reusing a resident instance means sending none of the load options that
+    would make the server reload it, and its own context window back
+    unchanged; the instance wins over what the caller configured, which is the
+    point of the flag. Loading on the CPU means ``num_gpu: 0``, over any value
+    the caller set.
+
+    Args:
+        options: The ``options`` block built for the request.
+        plan: The plan for this attempt, or None when the call did not ask.
+    """
+    if plan is None:
+        return
+    if plan.reuse:
+        requested = options.get("num_ctx")
+        dropped = sorted(k for k in options if k in _RUNNER_OPTIONS)
+        for key in dropped:
+            del options[key]
+        if plan.context_length:
+            options["num_ctx"] = plan.context_length
+            if requested is not None and requested != plan.context_length:
+                _log.warning(
+                    "Ollama: spare_gpu reuses the resident instance with a %d-token "
+                    "context instead of the %s requested, to avoid reloading it",
+                    plan.context_length, requested,
+                )
+        if dropped:
+            _log.debug(
+                "Ollama: spare_gpu reuses the resident instance; not sending %s",
+                ", ".join(dropped),
+            )
+    elif plan.cpu:
+        if options.get("num_gpu") not in (None, 0):
+            _log.debug(
+                "Ollama: spare_gpu loads on the CPU; num_gpu=%s replaced by 0",
+                options["num_gpu"],
+            )
+        options["num_gpu"] = 0
+
+
 def _tool_link(name: str | None, call_id: str | None) -> dict[str, str]:
     """The fields that tie a ``role: "tool"`` message to the call it answers."""
     link: dict[str, str] = {}
@@ -169,6 +268,9 @@ class OllamaProvider(BaseProvider):
     # /api/embed takes an input object with an image and an audio track; which
     # tags can read them is up to the model.
     SUPPORTED_EMBEDDING_FILE_TYPES: frozenset[str] = frozenset({"image", "audio"})
+
+    # Reads /api/ps to leave the GPU to the models already on it.
+    SUPPORTS_SPARE_GPU: bool = True
 
     # Lists the installed models, so it answers "is the server up" for free.
     PROBE_PATH: str | None = "/api/tags"
@@ -312,6 +414,105 @@ class OllamaProvider(BaseProvider):
                 break
         return info
 
+    def list_loaded_models(self, *, timeout: int | None = None) -> list[LoadedModel]:
+        """List the models the server holds in memory, and where, via ``/api/ps``.
+
+        Args:
+            timeout: Seconds to wait. Defaults to the configured timeout.
+
+        Returns:
+            One ``LoadedModel`` per resident model, its fields ``None`` where
+            the server reported nothing usable.
+
+        Raises:
+            NonRetryableHttpError: On a 4xx other than 408/409/425/429.
+            ProviderHttpError: On any other HTTP error response.
+            urllib.error.URLError: On network connection issues.
+        """
+        resp = self._get("/api/ps", self._resolve_timeout(timeout))
+        loaded: list[LoadedModel] = []
+        for entry in resp.get("models") or []:
+            name = entry.get("model") or entry.get("name")
+            if not name:
+                continue
+            vram = entry.get("size_vram")
+            loaded.append(LoadedModel(
+                id=name,
+                provider=self.provider_name,
+                size=_positive_int(entry.get("size")),
+                # Zero is a real answer here: the model sits on the CPU.
+                vram=vram if isinstance(vram, int) and not isinstance(vram, bool)
+                and vram >= 0 else None,
+                context_length=_positive_int(entry.get("context_length")),
+                expires_at=_parse_time(entry.get("expires_at")),
+                digest=entry.get("digest") or None,
+            ))
+        return loaded
+
+    def _plan_spare_gpu(self, model: str) -> GpuPlan:
+        """Decide from ``/api/ps`` how a ``spare_gpu=True`` request loads ``model``.
+
+        Three outcomes. A resident model is reused where it is, with its own
+        context window. A model that is not resident is loaded on the CPU when
+        another model holds GPU memory, and normally when none does, since then
+        there is nobody to evict. Nothing here is atomic: the state may change
+        between this request and the one it plans, a window of one local
+        round trip that is accepted and documented.
+
+        Raises:
+            NonRetryableHttpError: On a 4xx other than 408/409/425/429.
+            ProviderHttpError: On any other HTTP error response.
+            urllib.error.URLError: On network connection issues. A failure
+                fails the attempt; it never falls back to a plain load.
+        """
+        loaded = self.list_loaded_models(timeout=_PS_TIMEOUT)
+        resident = self._find_resident(model, loaded)
+        if resident is not None:
+            plan = GpuPlan(reuse=True, context_length=resident.context_length)
+        else:
+            plan = GpuPlan(cpu=any((m.vram or 0) > 0 for m in loaded))
+        _log.debug("Ollama spare_gpu plan for '%s': %s", model, plan)
+        return plan
+
+    def _find_resident(self, model: str, loaded: list[LoadedModel]) -> LoadedModel | None:
+        """The resident instance serving ``model``, if any.
+
+        Matched by name first, then by the weights. The server keeps one
+        instance per set of weights, so a tag built from another model's blobs
+        (a custom Modelfile over ``gemma4:e2b``, say) is served by that model's
+        instance, which ``/api/ps`` lists under the name it was loaded with.
+        Verified on 0.40.19: two such tags have different digests and the same
+        ``FROM`` blobs, and loading one evicts the other.
+        """
+        if not loaded:
+            return None
+        key = _model_key(model)
+        for entry in loaded:
+            if _model_key(entry.id) == key:
+                return entry
+        wanted = self._weights(model)
+        if not wanted:
+            return None
+        return next((e for e in loaded if self._weights(e.id) == wanted), None)
+
+    def _weights(self, model: str) -> frozenset[str] | None:
+        """The blob names of the ``FROM`` lines of a model's Modelfile.
+
+        Returns:
+            The set, or None when the server does not know the model or shows
+            no blob, which matches nothing.
+        """
+        try:
+            details = self._post("/api/show", {"model": model}, _PS_TIMEOUT)
+        except NonRetryableHttpError as exc:
+            _log.debug("Ollama: no Modelfile for '%s': %s", model, exc)
+            return None
+        blobs = frozenset(
+            re.split(r"[\\/]", path)[-1]
+            for path in _FROM_LINE.findall(details.get("modelfile") or "")
+        )
+        return blobs or None
+
     def _process_files_for_message(
         self, file_paths: list[str], prompt: str
     ) -> tuple[str, list[str]]:
@@ -447,13 +648,17 @@ class OllamaProvider(BaseProvider):
 
     def _base_payload(self, request: AiRequest, opts: dict[str, Any]) -> dict[str, Any]:
         """The fields ``/api/chat`` and ``/api/generate`` share."""
+        options = self._build_options(request, opts)
+        _apply_spare_gpu(options, request.spare_gpu)
         payload: dict[str, Any] = {
             "model": request.model,
             "stream": False,
-            "options": self._build_options(request, opts),
+            "options": options,
         }
+        # A resident instance reused under spare_gpu keeps its own residency:
+        # the server leaves it alone only when the field is absent.
         keep_alive = opts.get("keep_alive")
-        if keep_alive is not None:
+        if keep_alive is not None and not _reuses(request.spare_gpu):
             payload["keep_alive"] = keep_alive
         if request.format_json:
             payload["format"] = "json"
@@ -635,6 +840,7 @@ class OllamaProvider(BaseProvider):
         extra_options: dict | None = None,
         *,
         timeout: int | None = None,
+        spare_gpu: GpuPlan | None = None,
     ) -> None:
         """Pre-load an Ollama model into memory with the specified options.
 
@@ -663,15 +869,20 @@ class OllamaProvider(BaseProvider):
                 preload request options dict.
             timeout: Seconds to wait for the request. Defaults to the timeout
                 registered for this provider.
+            spare_gpu: The plan ``client.preload_model()`` or ``warm_up()``
+                built for ``spare_gpu=True``, or None.
         """
         options: dict[str, Any] = {}
         _fold_options(self.config.extra_options or {}, options)
         _fold_options(extra_options or {}, options)
         if context_size is not None:
             options["num_ctx"] = context_size
+        _apply_spare_gpu(options, spare_gpu)
 
         payload: dict[str, Any] = {"model": model, "messages": []}
-        effective_keep_alive = self._resolve_keep_alive(keep_alive)
+        effective_keep_alive = (
+            None if _reuses(spare_gpu) else self._resolve_keep_alive(keep_alive)
+        )
         if effective_keep_alive is not None:
             payload["keep_alive"] = effective_keep_alive
         if options:
@@ -686,7 +897,9 @@ class OllamaProvider(BaseProvider):
             _log.debug("Ollama: '%s' has no chat, loading it via /api/embed", model)
             self._post(
                 "/api/embed",
-                self._embed_load_payload(model, effective_keep_alive, context_size, extra_options),
+                self._embed_load_payload(
+                    model, effective_keep_alive, context_size, extra_options, spare_gpu
+                ),
                 effective_timeout,
             )
 
@@ -696,12 +909,14 @@ class OllamaProvider(BaseProvider):
         keep_alive: str | int | None,
         context_size: int | None,
         extra_options: dict | None,
+        spare_gpu: GpuPlan | None = None,
     ) -> dict[str, Any]:
         """The ``/api/embed`` request that loads a model and embeds nothing."""
         options: dict[str, Any] = {}
         _fold_options(extra_options or {}, options)
         if context_size is not None:
             options["num_ctx"] = context_size
+        _apply_spare_gpu(options, spare_gpu)
         payload: dict[str, Any] = {"model": model, "input": []}
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
@@ -716,6 +931,7 @@ class OllamaProvider(BaseProvider):
         *,
         keep_alive: str | int | None = None,
         timeout: int | None = None,
+        spare_gpu: GpuPlan | None = None,
     ) -> bool:
         """Load the model into memory via Ollama's own warm-up request.
 
@@ -732,6 +948,8 @@ class OllamaProvider(BaseProvider):
                 the calls that follow it agree on the residency.
             timeout: Seconds to wait for the load. Defaults to the timeout
                 registered for this provider.
+            spare_gpu: The plan ``client.warm_up()`` built for
+                ``spare_gpu=True``, or None.
 
         Returns:
             Always True: loading the model is always real work.
@@ -741,7 +959,7 @@ class OllamaProvider(BaseProvider):
             "Ollama warm-up: model=%s keep_alive=%s timeout=%ss",
             model, effective_keep_alive, self._resolve_timeout(timeout),
         )
-        self.preload_model(model, effective_keep_alive, timeout=timeout)
+        self.preload_model(model, effective_keep_alive, timeout=timeout, spare_gpu=spare_gpu)
         return True
 
     def unload_model(self, model: str, *, timeout: int | None = None) -> None:
@@ -825,10 +1043,11 @@ class OllamaProvider(BaseProvider):
 
         payload: dict[str, Any] = {"model": request.model, "input": inputs}
         keep_alive = opts.get("keep_alive")
-        if keep_alive is not None:
+        if keep_alive is not None and not _reuses(request.spare_gpu):
             payload["keep_alive"] = keep_alive
         options: dict[str, Any] = {}
         _fold_options(request.extra_options or {}, options)
+        _apply_spare_gpu(options, request.spare_gpu)
         if options:
             payload["options"] = options
         payload.update(_request_fields(opts, _EMBED_FIELDS))

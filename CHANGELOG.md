@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `spare_gpu=True` on `call_ai()`, `get_embedding()`, `get_embeddings()`, `warm_up()` and
+  `preload_model()` leaves the local GPU to the models already on it, for a tool that may
+  be called by a model running on the same Ollama server. Before each attempt `/api/ps`
+  is read. A model already in memory, under its own name or a tag built on the same
+  weights, is reused where it is, with its own context window and residency, and is not
+  unloaded by `cleanup()`. A model that is not in memory loads on the CPU while another
+  model holds GPU memory, and normally otherwise. Cloud providers honour it by doing
+  nothing, `script` receives it as a new `spare_gpu` payload field, and `lmstudio` and
+  `llamacpp` refuse it before sending. Verified live on Ollama 0.40.19. See
+  [docs/warm-up.md](docs/warm-up.md#sharing-the-gpu-with-a-caller).
+- `list_loaded_models(provider)` returns what a provider holds in memory and where, as
+  `LoadedModel` entries (exported) with a derived `placement` of `"gpu"`, `"cpu"` or
+  `"split"`. `ollama` reads `/api/ps`, cloud providers answer `[]`, and `lmstudio`,
+  `llamacpp` and `script` raise `UnsupportedOperationError`.
+- `BaseProvider.REMOTE` and `BaseProvider.SUPPORTS_SPARE_GPU` say which providers run
+  their models elsewhere and which steer a local load.
+
+### Fixed
+
+- `docs/warm-up.md` said that an Ollama request without `keep_alive` resets a loaded
+  model's timer to the server default. It leaves the timer as it was (verified on
+  0.40.19); only a model that request loads gets the default.
+
 ## [0.10.0] - 2026-12-03
 
 ### Added

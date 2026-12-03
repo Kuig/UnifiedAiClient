@@ -208,7 +208,7 @@ class TestWarmUpOllama(unittest.TestCase):
             result = provider.warm_up("gemma4:12b")
 
         self.assertIs(result, True)
-        preload.assert_called_once_with("gemma4:12b", None, timeout=None)
+        preload.assert_called_once_with("gemma4:12b", None, timeout=None, spare_gpu=None)
 
     def test_nothing_configured_leaves_keep_alive_to_the_server(self) -> None:
         """No library default: the server's own OLLAMA_KEEP_ALIVE applies.
@@ -262,7 +262,7 @@ class TestWarmUpOllama(unittest.TestCase):
         with patch.object(provider, "preload_model") as preload:
             provider.warm_up("gemma4:12b")
 
-        preload.assert_called_once_with("gemma4:12b", "45m", timeout=None)
+        preload.assert_called_once_with("gemma4:12b", "45m", timeout=None, spare_gpu=None)
 
     def test_explicit_keep_alive_beats_config(self) -> None:
         """The argument is the top of the precedence chain.
@@ -282,7 +282,7 @@ class TestWarmUpOllama(unittest.TestCase):
         with patch.object(provider, "preload_model") as preload:
             provider.warm_up("gemma4:12b", keep_alive=-1)
 
-        preload.assert_called_once_with("gemma4:12b", -1, timeout=None)
+        preload.assert_called_once_with("gemma4:12b", -1, timeout=None, spare_gpu=None)
 
     def test_keep_alive_and_timeout_reach_the_wire(self) -> None:
         """The whole point of A2: no configure_provider() in sight."""
