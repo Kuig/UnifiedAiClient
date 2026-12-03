@@ -21,9 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tools` on Gemini 2.x, which answers that pair with a 400. See
   [docs/code-execution.md](docs/code-execution.md).
 - `BaseProvider.SUPPORTS_CODE_EXECUTION` says which providers honour it.
+- On `anthropic` with `code_execution=True`, attached files are placed in the sandbox
+  container (`container_upload`, under `$INPUT_DIR`), for the current turn and for every
+  user entry of `messages`, so the code can open them. Images and PDFs still reach the
+  model directly as well. Files with no block of their own (`.xlsx`, `.zip`, audio, an
+  unrecognised extension) are accepted there instead of raising `UnsupportedFileError`.
+  Verified live on `claude-haiku-5-5`, including a container reused through the history.
+- `anthropic` `warm_up(file_paths=...)` uploads the files ahead of time, as `google`
+  does, into the cache `call_ai()` reads.
 
 ### Changed
 
+- `anthropic` uploads image and PDF attachments once through the Files API and sends
+  them by `file_id`, instead of base64 inside every request: a file on a history entry is
+  no longer re-encoded and re-sent on every turn, and the 32 MB request limit no longer
+  bounds the attachments. `cleanup()`, run at exit, deletes the uploads. Unlike a Gemini
+  upload, an Anthropic file never expires, so a process killed before its `atexit`
+  handlers leaves its uploads on the organisation's storage.
+- On `anthropic` with `code_execution=True`, text attachments go to the container only
+  and are no longer inlined into the prompt: the model reads them by running code, and a
+  large file meant for the code is not also paid for in input tokens.
 - `thinking=False` asks for the lowest reasoning level each model accepts, and
   `thinking=True` for a level above its default, looked up per model family where the
   accepted values differ. `False` now sends `low` to GPT-6, Mistral Large 4, Grok 4.5 to
@@ -69,6 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its results, the search results), which Google bills as input and reports apart
   from the prompt. A code execution call measured live reported 120 input tokens out of
   621 billed.
+- `cleanup()` deletes the files Anthropic's code execution produced. They were downloaded
+  and then left on the Files API, where nothing expires them. A `CodeFile.file_id` is
+  therefore valid for the life of the process only.
+- `google` uploads a file again when it changed on disk. The upload cache was keyed on
+  the path alone, so an edited file kept being served from its first upload and the model
+  answered about content the caller no longer had. The key is now the path, the size
+  and the modification time, through the new internal `file_utils.upload_cache_key()`,
+  shared with `anthropic`.
 
 ## [0.9.2] - 2026-11-26
 

@@ -599,7 +599,9 @@ class BaseProvider(ABC):
         not declare.
 
         ``google`` does not use this: it uploads every attachment through the
-        Files API and has never inlined anything.
+        Files API and has never inlined anything. ``anthropic`` uses it except
+        under ``code_execution``, where every attachment goes into the sandbox
+        container instead and text is not inlined.
 
         Args:
             paths: Local file paths attached to the current turn.

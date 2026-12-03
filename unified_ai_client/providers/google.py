@@ -19,7 +19,11 @@ from unified_ai_client.exceptions import (
     UnsupportedFileError,
     UnsupportedOperationError,
 )
-from unified_ai_client.file_utils import get_mime_type, normalize_file_paths
+from unified_ai_client.file_utils import (
+    get_mime_type,
+    normalize_file_paths,
+    upload_cache_key,
+)
 from unified_ai_client.http import is_settled_status
 from unified_ai_client.models import (
     AiRequest,
@@ -37,8 +41,8 @@ from unified_ai_client.providers.base import BaseProvider
 
 _log = logging.getLogger("unified_ai_client.providers.google")
 
-_UPLOADED_FILES: dict[str, Any] = {}
-"""Remote file references, keyed by absolute local path.
+_UPLOADED_FILES: dict[tuple[str, int, int], Any] = {}
+"""Remote file references, keyed by ``upload_cache_key()``: path, size and mtime.
 
 Module-level rather than per-instance because ``configure_provider('google')``
 evicts the cached provider instance. Held on the instance, this dict went with
@@ -46,8 +50,9 @@ it: the uploaded files were left on the remote quota with nothing holding a
 reference to delete them, and the next call re-uploaded every one of them.
 
 Assumes a single Google identity per process, which is what ``load_secrets()``
-provides. The key is the path alone, so a second API key in the same process
-would reuse references it cannot read.
+provides. The key holds no credential, so a second API key in the same process
+would reuse references it cannot read. Until 0.10.0 the key was the path alone,
+and a file edited on disk kept being served from its first upload.
 """
 
 _UPLOADED_FILES_LOCK = threading.Lock()
@@ -239,9 +244,9 @@ class GoogleProvider(BaseProvider):
     ) -> Any:
         """Upload a file to Google Cloud or return the cached reference.
 
-        If the same local file path has already been uploaded in this
-        session, the existing remote reference is returned immediately
-        without a network round-trip.
+        If the same local file, unchanged since (same size and modification
+        time), has already been uploaded in this process, the existing remote
+        reference is returned immediately without a network round-trip.
 
         Polls at most `upload_poll_timeout` times (one second apart)
         waiting for the file to become ACTIVE.
@@ -258,9 +263,9 @@ class GoogleProvider(BaseProvider):
                 other than 408, 409, 425 and 429), also the SDK's own error type.
             RuntimeError: On any other upload failure or polling timeout.
         """
-        abs_path = os.path.abspath(file_path)
+        cache_key = upload_cache_key(file_path)
         with _UPLOADED_FILES_LOCK:
-            cached = _UPLOADED_FILES.get(abs_path)
+            cached = _UPLOADED_FILES.get(cache_key)
         if cached is not None:
             _log.info(
                 "File '%s' already uploaded, reusing cached reference",
@@ -282,7 +287,7 @@ class GoogleProvider(BaseProvider):
                         elapsed + 1,
                     )
                     with _UPLOADED_FILES_LOCK:
-                        _UPLOADED_FILES[abs_path] = file_ref
+                        _UPLOADED_FILES[cache_key] = file_ref
                     return file_ref
                 elif "FAILED" in state_str:
                     raise RuntimeError("Google file processing failed.")
@@ -290,7 +295,7 @@ class GoogleProvider(BaseProvider):
                     time.sleep(1)
                 else:
                     with _UPLOADED_FILES_LOCK:
-                        _UPLOADED_FILES[abs_path] = file_ref
+                        _UPLOADED_FILES[cache_key] = file_ref
                     return file_ref
             raise TimeoutError(
                 f"Google file upload polling timed out after {upload_poll_timeout}s"

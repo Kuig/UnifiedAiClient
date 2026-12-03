@@ -225,7 +225,7 @@ def warm_up(
 |---|---|---|---|
 | `provider` | `str` | required | Provider name. |
 | `model` | `str` | required | Model identifier to warm up. |
-| `file_paths` | `str \| list[str] \| None` | `None` | Files to upload ahead of time. Used only by providers with a remote file store (currently `google`) and by scripts that act on it. Ignored elsewhere. |
+| `file_paths` | `str \| list[str] \| None` | `None` | Files to upload ahead of time. Used only by providers with a remote file store (`google`, `anthropic`) and by scripts that act on it. Ignored elsewhere. |
 | `keep_alive` | `str \| int \| None` | `None` | How long the model stays resident once loaded. `None` uses whatever `configure_provider()` registered, so a warm-up and the calls after it agree. Values as in `preload_model`. Honoured by `ollama` and `script`. |
 | `timeout` | `int \| None` | `None` | Seconds to wait for the warm-up. `None` uses the provider's configured timeout. Useful when a cold model takes longer to load than a normal request takes to answer. Ignored by `google`, whose SDK calls take no per-call timeout here. |
 
@@ -465,7 +465,8 @@ response = call_ai(provider="ollama", model="gemma4:12b", prompt="Hello")
 ### `cleanup`
 
 Releases what every cached provider is holding. Two kinds of resource: remote ones, such
-as files uploaded to Gemini, which are deleted to free cloud quota; and local models still
+as files uploaded to Gemini or to Anthropic's Files API, and on Anthropic the files code
+execution produced, which are deleted to free cloud storage; and local models still
 resident, which are unloaded to free VRAM.
 
 Registered to run at process exit via `atexit` on the first `call_ai()`, `warm_up()`,
@@ -725,7 +726,7 @@ A file the code produced, in `CodeExecution.files`.
 | `name` | `str \| None` | required | The file name the provider gave it. |
 | `mime_type` | `str \| None` | required | Its media type, such as `"image/png"`. |
 | `data` | `bytes \| None` | required | Its bytes. `None` only when downloading it failed, which is logged as a warning. |
-| `file_id` | `str \| None` | `None` | On `anthropic`, the Files API id it was downloaded from. `None` on `google`, which returns the bytes inline. |
+| `file_id` | `str \| None` | `None` | On `anthropic`, the Files API id it was downloaded from, valid until `cleanup()` deletes the file (at process exit at the latest). `None` on `google`, which returns the bytes inline. |
 
 ### `ProviderConfig`
 

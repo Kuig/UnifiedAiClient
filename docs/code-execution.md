@@ -98,16 +98,21 @@ answers it without sending anything.
   `"text_editor"` for a file operation, whose `code` is the operation's input as JSON.
 - Files the code writes to `$OUTPUT_DIR` are downloaded from the Files API during the same
   call. If a download fails, the call still succeeds: the file comes back with
-  `data=None` and its `file_id`, and a warning is logged.
+  `data=None` and its `file_id`, and a warning is logged. Either way the file is deleted
+  from the Files API by `cleanup()`, at exit at the latest, because an Anthropic file
+  never expires by itself: the `file_id` is good for the life of the process only.
 - **The container is reused through the history.** Each response that ran code names its
   container, and `response.message` keeps that name. A later call whose `messages` hold
   that turn runs in the same container, with the files written earlier still there. To
   choose a container yourself, pass `extra_options={"container": "<id>"}`. A container
   expires 30 days after creation, and a history pointing at an expired one gets the API's
   error. Start a new conversation, or drop that turn, to get a fresh one.
-- Files you attach with `file_path` are **not** placed in the container: images and PDFs
-  go to the model as usual, and text files are inlined into the prompt. The code can work
-  on their content only through what the model writes out.
+- Files you attach with `file_path`, or in a user entry of `messages`, are placed in the
+  container under `$INPUT_DIR`, where the model finds them by itself. Images and PDFs also
+  reach the model directly; text files go to the container only, and are no longer
+  inlined; files of any other type (`.xlsx`, `.zip`, audio) are accepted because the code
+  can open them. See
+  [Multimodal Input](multimodal.md#attachments-in-the-code-execution-container).
 - Billed by container time, with a monthly free allowance, and free when the same request
   also uses web search (`web_search=True` on a model with the dynamic search tool). See
   Anthropic's pricing.

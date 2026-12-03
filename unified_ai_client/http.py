@@ -4,6 +4,7 @@ import json
 import logging
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any, NoReturn
 
 from unified_ai_client.exceptions import NonRetryableHttpError, ProviderHttpError
@@ -175,6 +176,88 @@ def post_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        _raise_for_http_error(exc, url)
+
+
+def post_multipart(
+    url: str,
+    field: str,
+    filename: str,
+    data: bytes,
+    mime_type: str,
+    timeout: int,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """POST one file as ``multipart/form-data`` and return the parsed JSON response.
+
+    Built by hand so no dependency is needed for a single file part. The body is
+    assembled in memory, so the whole file is read first: fine for the sizes a
+    Files API accepts per upload, and the reason the caller passes ``data``
+    rather than a stream.
+
+    Args:
+        url: Absolute URL to post to.
+        field: Name of the form field that carries the file.
+        filename: File name sent in the part's ``Content-Disposition``.
+        data: The file's content.
+        mime_type: The part's ``Content-Type``.
+        timeout: Seconds to wait for the response.
+        headers: Extra headers, typically authentication. ``Content-Type`` is
+            always set, with the boundary, and cannot be overridden.
+
+    Returns:
+        The parsed JSON response.
+
+    Raises:
+        NonRetryableHttpError: On a 4xx other than 408/409/425/429, or a 501.
+        ProviderHttpError: On any other HTTP error response.
+        urllib.error.URLError: On a connection failure, which stays retryable.
+        json.JSONDecodeError: If the response body is not JSON.
+    """
+    boundary = f"uac-{uuid.uuid4().hex}"
+    # Quotes and line breaks would end the header early; nothing else in a file
+    # name can break the part.
+    safe_name = filename.replace('"', "_").replace("\r", "_").replace("\n", "_")
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: {mime_type}\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    request_headers: dict[str, str] = dict(headers or {})
+    request_headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    req = urllib.request.Request(
+        url, data=head + data + tail, headers=request_headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        _raise_for_http_error(exc, url)
+
+
+def delete(
+    url: str,
+    timeout: int,
+    headers: dict[str, str] | None = None,
+) -> None:
+    """Send a DELETE request, discarding whatever body comes back.
+
+    Args:
+        url: Absolute URL of the resource to delete.
+        timeout: Seconds to wait for the response.
+        headers: Extra headers, typically authentication.
+
+    Raises:
+        NonRetryableHttpError: On a 4xx other than 408/409/425/429, or a 501.
+        ProviderHttpError: On any other HTTP error response.
+        urllib.error.URLError: On a connection failure.
+    """
+    req = urllib.request.Request(url, headers=dict(headers or {}), method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
     except urllib.error.HTTPError as exc:
         _raise_for_http_error(exc, url)
 

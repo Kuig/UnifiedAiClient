@@ -33,7 +33,7 @@ What each provider does:
 | `ollama` | Loads the model through Ollama's own warm-up request | No |
 | `lmstudio`, `llamacpp` | Sends a one-token completion | No (see the note below) |
 | `openai`, `mistral`, `cohere`, `meta`, `groq`, `xai` | Free `GET /v1/models` | No |
-| `anthropic` | Free `GET /v1/models` | No |
+| `anthropic` | Free `GET /v1/models`, uploads `file_paths` to the Files API | No |
 | `script` | Sends `mode: "warm_up"` to the script | Depends on the script |
 
 > [!IMPORTANT]
@@ -147,7 +147,7 @@ the process for the minutes a generation timeout allows.
 
 | | `preload_model()` | `warm_up()` | `unload_model()` |
 |---|---|---|---|
-| What it does | Pins a model in resident memory | Prepares the whole channel: client, connection, authentication, and on Google the uploaded files | Releases a resident model |
+| What it does | Pins a model in resident memory | Prepares the whole channel: client, connection, authentication, and on Google and Anthropic the uploaded files | Releases a resident model |
 | Where it works | Ollama, and scripts that implement it | Every provider | Ollama, and scripts that implement it |
 | Also does | Registers `context_size` / `extra_options` for later calls | Nothing persistent beyond the warmed resources | Drops the model from the set `cleanup()` drains |
 
@@ -155,6 +155,8 @@ the process for the minutes a generation timeout allows.
 
 `cleanup()` releases both kinds of resource: remote files uploaded to a provider are
 deleted to free cloud quota, and local models still resident are unloaded to free VRAM.
+On Anthropic that includes the files code execution produced, and it matters more than on
+Google: an Anthropic file never expires by itself.
 Files uploaded by `warm_up()` go into the same cache `call_ai()` reads from, so warming up
 does not change the resource lifecycle.
 

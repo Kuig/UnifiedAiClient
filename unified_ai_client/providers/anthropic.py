@@ -4,15 +4,20 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any
 
-from unified_ai_client.exceptions import ModelRefusalError, NonRetryableError
+from unified_ai_client.exceptions import (
+    ModelRefusalError,
+    NonRetryableError,
+    NonRetryableHttpError,
+)
 from unified_ai_client.file_utils import (
-    encode_file_base64,
     get_mime_type,
     normalize_file_paths,
+    upload_cache_key,
 )
-from unified_ai_client.http import get_bytes, get_json, post_json
+from unified_ai_client.http import delete, get_bytes, get_json, post_json, post_multipart
 from unified_ai_client.models import (
     AiRequest,
     AiResponse,
@@ -31,10 +36,48 @@ _log = logging.getLogger("unified_ai_client.providers.anthropic")
 _ANTHROPIC_VERSION = "2023-06-01"
 
 _FILES_API_BETA = "files-api-2025-04-14"
-"""Beta header sent on Files API requests only, to download what code produced.
+"""Beta header sent on Files API requests (upload, metadata, download, delete).
 
 The Files API was a beta under this header, and an opt-in header stays valid once
-a feature leaves beta. Verified against the documentation only: no live account.
+a feature leaves beta. It is not sent on ``/v1/messages``, which takes a file
+reference without it.
+"""
+
+_UPLOADED_FILES: dict[tuple[str, int, int], str] = {}
+"""Files API ids of uploaded attachments, keyed by ``upload_cache_key()``.
+
+Module-level rather than per-instance for the reason ``google._UPLOADED_FILES``
+is: ``configure_provider('anthropic')`` evicts the cached instance, and the ids
+would go with it, leaving the files on the organisation's storage with nothing
+able to delete them. That matters more here than on Google, because an
+Anthropic file never expires: it stays until something deletes it.
+
+Assumes a single Anthropic identity per process, which is what
+``load_secrets()`` provides.
+"""
+
+_GENERATED_FILES: set[str] = set()
+"""Files API ids of files the code execution tool left in ``$OUTPUT_DIR``.
+
+Downloaded in the call that produced them, then deleted by ``cleanup()`` like
+the uploads: everything this library causes to exist on the Files API is
+released by it.
+"""
+
+_FILES_LOCK = threading.Lock()
+"""Guards ``_UPLOADED_FILES`` and ``_GENERATED_FILES``, never the network I/O.
+
+Two threads asking for the same new file can both upload it; the second id
+replaces the first in the cache and the first is then never deleted. Holding
+the lock across an upload would serialise every attachment of every thread.
+"""
+
+_DELETE_TIMEOUT = 30
+"""Seconds ``cleanup()`` waits for each delete, not ``config.timeout``.
+
+That one is sized for a generation and may be minutes long; a delete is a
+metadata request, and ``cleanup()`` runs at exit, where a stalled network must
+not hold the process for minutes per file.
 """
 
 
@@ -43,11 +86,16 @@ class AnthropicProvider(BaseProvider):
 
     Uses the /v1/messages endpoint directly via urllib, with no SDK.
 
-    File handling:
-    - Images: base64 image content block.
-    - PDFs: base64 document content block.
+    File handling: every attachment is uploaded once through the Files API
+    (``POST /v1/files``) and referenced by ``file_id``; ``cleanup()`` deletes it.
+    - Images: image content block with a file source.
+    - PDFs: document content block with a file source.
     - Text files: inlined via inline_text_attachments().
-    - Audio: rejected. The Messages API has no audio block.
+    - Audio, video, anything else: rejected. The Messages API has no block.
+    With ``code_execution`` every attachment also goes into the container as a
+    ``container_upload`` block, so the code can open it. Text then goes there
+    only, and the classes without a block are accepted, since they reach the
+    sandbox for real.
 
     Thinking: the request shape depends on the model generation, see
     _build_thinking_payload(). Reasoning text is extracted from
@@ -141,6 +189,13 @@ class AnthropicProvider(BaseProvider):
         "text_editor_code_execution": "text_editor",
         "code_execution": "python",
     }
+    # What a container_upload accepts: any file at all, since the code decides
+    # what to do with it. Text is accepted by validate_files() regardless.
+    _CONTAINER_FILE_TYPES: frozenset[str] = frozenset(
+        {"image", "audio", "video", "document", "unknown"}
+    )
+    # The classes that also get a block the model reads directly.
+    _NATIVE_BLOCK_TYPES: frozenset[str] = frozenset({"image", "document"})
 
     def __init__(self, config: ProviderConfig, api_key: str = "") -> None:
         """Initialize the Anthropic provider.
@@ -402,6 +457,58 @@ class AnthropicProvider(BaseProvider):
         self._require_api_key()
         return get_json(f"{self.base_url}{endpoint}", timeout, self._auth_headers())
 
+    def _files_headers(self) -> dict[str, str]:
+        """``_auth_headers()`` plus the Files API beta header."""
+        return {**self._auth_headers(), "anthropic-beta": _FILES_API_BETA}
+
+    def _upload_file(self, file_path: str, timeout: int | None = None) -> str:
+        """Upload a file through the Files API, or return the id it already has.
+
+        A file already uploaded in this process, unchanged since (same size and
+        modification time), costs no request. Runs inside ``call()``, so inside
+        ``with_retry()``: a settled status such as a 413 fails at once, a
+        transient one retries the call, and whatever was uploaded before the
+        failure is reused by the next attempt.
+
+        Args:
+            file_path: Path to the local file.
+            timeout: Seconds to wait. Defaults to the configured timeout.
+
+        Returns:
+            The file's Files API id.
+
+        Raises:
+            NonRetryableHttpError: On a 4xx other than 408/409/425/429.
+            ProviderHttpError: On any other HTTP error response.
+            urllib.error.URLError: On connection errors.
+            ValueError: If no API key is set.
+        """
+        cache_key = upload_cache_key(file_path)
+        with _FILES_LOCK:
+            cached = _UPLOADED_FILES.get(cache_key)
+        name = os.path.basename(file_path)
+        if cached is not None:
+            _log.info("File '%s' already uploaded, reusing cached reference", name)
+            return cached
+
+        self._require_api_key()
+        # get_mime_type() falls back to application/octet-stream, which the
+        # Files API takes for a file only the container will read.
+        mime_type = get_mime_type(file_path)
+        with open(file_path, "rb") as f:
+            data = f.read()
+        _log.info("Uploading file '%s' to the Anthropic Files API...", name)
+        resp = post_multipart(
+            f"{self.base_url}/v1/files", "file", name, data, mime_type,
+            self._resolve_timeout(timeout), self._files_headers(),
+        )
+        file_id = resp.get("id")
+        if not file_id:
+            raise RuntimeError(f"Anthropic Files API returned no id for '{name}': {resp}")
+        with _FILES_LOCK:
+            _UPLOADED_FILES[cache_key] = str(file_id)
+        return str(file_id)
+
     def list_models(self, *, timeout: int | None = None) -> list[ModelInfo]:
         """List models through ``GET /v1/models``.
 
@@ -453,34 +560,61 @@ class AnthropicProvider(BaseProvider):
         keep_alive: str | int | None = None,
         timeout: int | None = None,
     ) -> bool:
-        """Open the connection with a free metadata request.
+        """Open the connection with a free metadata request, and upload files.
 
         ``GET /v1/models`` consumes no tokens. It pays the DNS + TCP + TLS
-        handshake and validates the API key.
+        handshake and validates the API key. Files go into the same cache
+        ``call()`` reads and ``cleanup()`` empties.
+
+        Every existing file is uploaded, whatever its class: whether a later
+        call runs code, and so takes a spreadsheet or reads a text file from
+        the container rather than inline, is not known here. An upload no call
+        uses costs a request and is deleted by ``cleanup()`` all the same.
 
         Args:
             model: Unused. Listing models warms the channel regardless.
-            file_paths: Ignored. Anthropic takes attachments inline in the
-                request and keeps no remote file store.
+            file_paths: Optional path or list of paths to upload ahead of time.
             keep_alive: Ignored. Anthropic holds no model on the caller's
                 behalf, so it has no residency to control.
-            timeout: Seconds to wait. Defaults to the configured timeout.
+            timeout: Seconds to wait, per request. Defaults to the configured
+                timeout.
 
         Returns:
             Always True.
+
+        Raises:
+            MissingFileError: If a path does not exist.
         """
         self._get("/v1/models", self._resolve_timeout(timeout))
+        paths = normalize_file_paths(file_paths)
+        for path, _ in self._validate_files(paths, self._CONTAINER_FILE_TYPES):
+            self._upload_file(path, timeout)
         return True
 
     def _build_content_blocks(
-        self, prompt: str, file_paths: list[str], *, pad_if_empty: bool = True
+        self,
+        prompt: str,
+        file_paths: list[str],
+        *,
+        pad_if_empty: bool = True,
+        to_container: bool = False,
+        timeout: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Build the native-attachment and text blocks any message is made of.
+        """Build the attachment and text blocks any message is made of.
 
         Shared by a plain user turn and a history message that also carries
         tool_calls, so text and attachments are handled identically either
         way: a caller does not lose its file or its prompt just because
         tool_calls happen to be present in the same message.
+
+        Every attachment is uploaded through ``_upload_file()`` and referenced
+        by its id. With ``to_container`` each one also becomes a
+        ``container_upload`` block, which puts it in the code execution
+        container: images and PDFs keep the block the model reads directly,
+        text and every class without a block go to the container only. Those
+        are accepted there rather than refused, because the file really
+        reaches the sandbox, and text is not inlined as well: a large CSV meant
+        for the code would otherwise be paid for in input tokens too.
 
         Args:
             prompt: The message text.
@@ -492,35 +626,38 @@ class AnthropicProvider(BaseProvider):
                 (tool_use blocks, currently the only such caller) passes
                 False: those guarantee the array is non-empty on their own,
                 so padding here would only waste a block.
+            to_container: Also place every attachment in the code execution
+                container, for a user turn of a call with ``code_execution``.
+            timeout: Seconds to wait for each upload.
 
         Returns:
-            Content blocks: one native block per attachment, followed by a
-            text block when the prompt has anything to say (or when nothing
-            else does and padding was requested).
+            Content blocks: the attachment blocks, followed by a text block
+            when the prompt has anything to say (or when nothing else does and
+            padding was requested).
 
         Raises:
-            FileNotFoundError: If an attachment does not exist.
-            UnsupportedFileError: If an attachment is neither text nor a class
-                the Messages API accepts. Audio lands here: dropping it silently
-                let the model answer as though it had heard the recording.
+            MissingFileError: If an attachment does not exist.
+            UnsupportedFileError: Without ``to_container``, if an attachment is
+                neither text nor a class the Messages API accepts. Audio lands
+                here: dropping it silently let the model answer as though it
+                had heard the recording.
         """
-        effective_prompt, native = self._partition_attachments(file_paths, prompt)
-
         content: list[dict[str, Any]] = []
-        for fp, ft in native:
-            if ft not in ("image", "document"):
-                raise self._unsupported_native_error(fp, ft)
-            _log.debug("Anthropic: '%s' → %s base64 block", os.path.basename(fp), ft)
-            content.append({
-                "type": ft,
-                "source": {
-                    "type": "base64",
-                    "media_type": (
-                        "application/pdf" if ft == "document" else get_mime_type(fp)
-                    ),
-                    "data": encode_file_base64(fp),
-                },
-            })
+        if to_container:
+            effective_prompt = prompt
+            for fp, ft in self._validate_files(file_paths, self._CONTAINER_FILE_TYPES):
+                file_id = self._upload_file(fp, timeout)
+                if ft in self._NATIVE_BLOCK_TYPES:
+                    content.append(self._file_block(ft, file_id))
+                _log.debug("Anthropic: '%s' -> container_upload", os.path.basename(fp))
+                content.append({"type": "container_upload", "file_id": file_id})
+        else:
+            effective_prompt, native = self._partition_attachments(file_paths, prompt)
+            for fp, ft in native:
+                if ft not in self._NATIVE_BLOCK_TYPES:
+                    raise self._unsupported_native_error(fp, ft)
+                _log.debug("Anthropic: '%s' -> %s file block", os.path.basename(fp), ft)
+                content.append(self._file_block(ft, self._upload_file(fp, timeout)))
 
         # An empty text block is a 400, and prompt="" with only a file attached
         # is a legitimate "describe this" call.
@@ -528,28 +665,46 @@ class AnthropicProvider(BaseProvider):
             content.append({"type": "text", "text": effective_prompt})
         return content
 
+    @staticmethod
+    def _file_block(file_type: str, file_id: str) -> dict[str, Any]:
+        """An ``image`` or ``document`` block reading an uploaded file."""
+        return {"type": file_type, "source": {"type": "file", "file_id": file_id}}
+
     def _build_user_content(
-        self, prompt: str, file_paths: list[str]
+        self,
+        prompt: str,
+        file_paths: list[str],
+        *,
+        to_container: bool = False,
+        timeout: int | None = None,
     ) -> list[dict[str, Any]]:
         """Build Anthropic-style content blocks for a user message.
 
         Args:
             prompt: The user prompt text.
             file_paths: List of file paths to attach.
+            to_container: Also place every attachment in the code execution
+                container, see ``_build_content_blocks()``.
+            timeout: Seconds to wait for each upload.
 
         Returns:
             List of content block dicts in Anthropic format.
 
         Raises:
-            FileNotFoundError: If an attachment does not exist.
-            UnsupportedFileError: If an attachment is neither text nor a class
-                the Messages API accepts. Audio lands here: dropping it silently
-                let the model answer as though it had heard the recording.
+            MissingFileError: If an attachment does not exist.
+            UnsupportedFileError: Without ``to_container``, if an attachment is
+                neither text nor a class the Messages API accepts.
         """
-        return self._build_content_blocks(prompt, file_paths)
+        return self._build_content_blocks(
+            prompt, file_paths, to_container=to_container, timeout=timeout
+        )
 
     def _build_message(
-        self, msg: dict[str, Any]
+        self,
+        msg: dict[str, Any],
+        *,
+        to_container: bool = False,
+        timeout: int | None = None,
     ) -> dict[str, Any]:
         """Build a single message dict, processing optional 'files' key.
 
@@ -561,6 +716,10 @@ class AnthropicProvider(BaseProvider):
                  ``tool_result`` block. An assistant entry carrying this
                  provider's ``provider_state`` is replayed from it, signed
                  thinking blocks included.
+            to_container: The call runs code, so a user message's files also
+                go into the container. An assistant message's files do not:
+                a ``container_upload`` belongs to a user turn.
+            timeout: Seconds to wait for each upload.
 
         Returns:
             Anthropic-format message dict.
@@ -596,7 +755,9 @@ class AnthropicProvider(BaseProvider):
         if role == "assistant" and msg.get("tool_calls"):
             # Same builder as any other message, so a file on this entry is
             # kept; the tool_use blocks below make padding unnecessary.
-            content = self._build_content_blocks(text, file_paths, pad_if_empty=False)
+            content = self._build_content_blocks(
+                text, file_paths, pad_if_empty=False, timeout=timeout
+            )
             for i, tc in enumerate(msg["tool_calls"]):
                 call_id, name, arguments = self._tool_call_fields(tc)
                 content.append({
@@ -608,7 +769,10 @@ class AnthropicProvider(BaseProvider):
             return {"role": role, "content": content}
 
         if file_paths or role == "user":
-            content = self._build_user_content(text, file_paths)
+            content = self._build_user_content(
+                text, file_paths, to_container=to_container and role == "user",
+                timeout=timeout,
+            )
         else:
             content = [{"type": "text", "text": text}]
         return {"role": role, "content": content}
@@ -705,16 +869,27 @@ class AnthropicProvider(BaseProvider):
         message holding the matching ``tool_use`` blocks. Consecutive user
         messages are merged into one, so several ``role: "tool"`` entries, or a
         tool result followed by a new prompt, form a single valid turn.
+
+        With ``code_execution`` the files of every user message, history
+        included, go into the container: the request carries everything the
+        call needs, as every other part of it does, whether the container is
+        new or one reused from the history.
         """
+        to_container = bool(request.code_execution)
         messages: list[dict[str, Any]] = []
         for msg in request.messages or []:
-            self._append_merged(messages, self._build_message(msg))
+            self._append_merged(messages, self._build_message(
+                msg, to_container=to_container, timeout=request.timeout
+            ))
 
         if self._wants_current_turn(request):
             file_paths = normalize_file_paths(request.file_path)
             self._append_merged(messages, {
                 "role": "user",
-                "content": self._build_user_content(request.prompt, file_paths),
+                "content": self._build_user_content(
+                    request.prompt, file_paths, to_container=to_container,
+                    timeout=request.timeout,
+                ),
             })
         if request.tool_results:
             self._append_merged(messages, {
@@ -1044,8 +1219,12 @@ class AnthropicProvider(BaseProvider):
         A failed download does not fail the call: the answer is already paid
         for, and retrying the call would run the code again. The file comes
         back with ``data=None`` and its ``file_id``, and a warning is logged.
+        Either way the id is tracked for ``cleanup()`` to delete, since an
+        Anthropic file never expires on its own.
         """
-        headers = {**self._auth_headers(), "anthropic-beta": _FILES_API_BETA}
+        with _FILES_LOCK:
+            _GENERATED_FILES.add(file_id)
+        headers = self._files_headers()
         url = f"{self.base_url}/v1/files/{file_id}"
         name: str | None = None
         mime_type: str | None = None
@@ -1063,3 +1242,46 @@ class AnthropicProvider(BaseProvider):
         return CodeFile(
             name=name, mime_type=mime_type or served_type, data=data, file_id=file_id,
         )
+
+    def cleanup(self) -> None:
+        """Delete every file this library put on the Anthropic Files API.
+
+        Uploaded attachments and files the code execution tool produced alike,
+        including those of an earlier instance evicted by
+        ``configure_provider()``: both registries live at module level. An entry
+        is removed only once its delete succeeded, so a file that could not be
+        deleted is retried by the next ``cleanup()`` rather than forgotten. A
+        404 counts as success, the file being gone either way. Never raises.
+        """
+        with _FILES_LOCK:
+            uploads = list(_UPLOADED_FILES.items())
+            generated = list(_GENERATED_FILES)
+        if not (uploads or generated) or not self.api_key:
+            return
+        timeout = _DELETE_TIMEOUT
+        headers = self._files_headers()
+
+        def _delete(file_id: str) -> bool:
+            try:
+                delete(f"{self.base_url}/v1/files/{file_id}", timeout, headers)
+            except NonRetryableHttpError as exc:
+                if exc.code == 404:
+                    return True
+                _log.debug("Failed to delete Anthropic file '%s': %s", file_id, exc)
+                return False
+            except Exception as exc:  # noqa: BLE001 - cleanup() never raises
+                # Swallowed so the other deletes still run, but a file left on
+                # the storage is the leak cleanup() exists to prevent.
+                _log.debug("Failed to delete Anthropic file '%s': %s", file_id, exc)
+                return False
+            return True
+
+        for key, file_id in uploads:
+            if _delete(file_id):
+                with _FILES_LOCK:
+                    if _UPLOADED_FILES.get(key) == file_id:
+                        del _UPLOADED_FILES[key]
+        for file_id in generated:
+            if _delete(file_id):
+                with _FILES_LOCK:
+                    _GENERATED_FILES.discard(file_id)

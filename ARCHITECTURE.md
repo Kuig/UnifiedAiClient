@@ -44,7 +44,7 @@ unified_ai_client/
     ├── ollama.py         # Ollama: urllib, images[], context_size
     ├── openai_compat.py  # Base for OpenAI-compatible APIs
     ├── openai.py         # OpenAI: native PDF blocks, embedding dimensions
-    ├── anthropic.py      # Anthropic: urllib, image/document blocks, thinking
+    ├── anthropic.py      # Anthropic: urllib, Files API uploads, thinking, cleanup
     ├── mistral.py        # Mistral (OpenAI-compatible)
     ├── cohere.py         # Cohere (OpenAI-compatible)
     ├── meta.py           # Meta Model API (OpenAI-compatible)
@@ -90,8 +90,9 @@ reason: an empty list would read as an account with no models.
 All four registries live at module level rather than on the provider instances, and that is
 load-bearing rather than incidental. `configure_provider()` evicts the cached instance, so
 anything kept on the instance is silently lost the moment a consumer reconfigures. The
-resident-model set and Google's uploaded-file cache both have to outlive that eviction, or the
-resource they track is leaked with nothing left holding a reference to release it.
+resident-model set and the uploaded-file caches of Google and Anthropic all have to outlive
+that eviction, or the resource they track is leaked with nothing left holding a reference to
+release it.
 
 The fourth registry exists because surviving the eviction is only half the problem. `cleanup()`
 walks providers by name and resolves each one through `get_provider()`, rebuilding whatever was
@@ -142,8 +143,7 @@ providers.
 
 **The bespoke adapters** are the three whose APIs are not OpenAI-shaped. `google` uses the
 `google-genai` SDK, uploads attachments through the Files API and polls them to the
-`ACTIVE` state, keeps an upload cache so the same file is not sent twice, and is the only
-provider with remote resources to release. It pins the API version rather than
+`ACTIVE` state, and keeps an upload cache so the same file is not sent twice. It pins the API version rather than
 inheriting the SDK's default, because that default changed under it once (`v1beta` to
 `v1` in `google-genai` 3.0) and turned off most of what the adapter sends on Gemini 2.5.
 Embeddings are the one path that never uploads: `embed_content` does not read Files API
@@ -152,7 +152,10 @@ than going through `http.py`, the adapter maps the settled ones onto subclasses 
 also `NonRetryableError`, by the same status rule. `ollama` speaks the native `/api/chat`
 endpoint, which carries images in a single `images[]` field and maps `context_size` to
 `num_ctx` and `max_tokens` to `num_predict`. `anthropic` speaks `/v1/messages` over
-`urllib`.
+`urllib`, and uploads attachments through its Files API into a cache of the same kind as
+Google's. With code execution on, the same uploads also go into the sandbox container,
+which is why the attachment rules there depend on the request and not only on the class
+of the file: a file the code can open is a file the request can honour.
 
 All three of the HTTP-speaking families keep `_post` and `_get` as their own methods, but
 those are now thin wrappers: they resolve the URL, add their authentication headers through
@@ -302,9 +305,11 @@ variables first and a `secrets.json` in the consuming project's working director
 The check for a missing key fires at request time rather than at construction, because
 providers are built eagerly, long before anyone knows whether a request will follow.
 
-**Resource lifecycle.** Two kinds of resource outlive a single call. Google holds remote
-files: uploads go into a module-level cache that both `warm_up()` and `call_ai()` read, and
-`cleanup()` deletes them to free cloud quota. Ollama and scripts hold a local model in
+**Resource lifecycle.** Two kinds of resource outlive a single call. Google and Anthropic
+hold remote files: uploads go into a module-level cache that both `warm_up()` and `call_ai()`
+read, and `cleanup()` deletes them to free cloud quota, together with the files Anthropic's
+code execution produced. An Anthropic file never expires on its own, so there the deletion
+is the only thing that frees it. Ollama and scripts hold a local model in
 memory: `call_ai()`, `warm_up()`, `preload_model()` and the embedding functions record what they
 loaded, and `cleanup()` unloads it to free VRAM. Cleanup is registered with `atexit` on the
 first of those calls, so a process that warms up and then crashes still releases both. That

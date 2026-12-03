@@ -479,8 +479,10 @@ def warm_up(
     | ``llamacpp``            | servers load the model on first inference.     |
     | ``openai``, ``mistral``,| Free ``GET /v1/models``: opens the connection  |
     | ``cohere``, ``meta``,   | and validates the key without consuming        |
-    | ``groq``, ``xai``,      | tokens.                                        |
-    | ``anthropic``           |                                                |
+    | ``groq``, ``xai``       | tokens.                                        |
+    | ``anthropic``           | Free ``GET /v1/models``, and uploads           |
+    |                         | ``file_paths`` to the Files API, into the same |
+    |                         | cache ``call_ai()`` reads.                     |
     | ``script``              | Sends ``mode: "warm_up"``; scripts that do not |
     |                         | implement it simply report nothing to do.      |
     +-------------------------+------------------------------------------------+
@@ -499,8 +501,8 @@ def warm_up(
         provider: Provider name (e.g. ``'google'``, ``'ollama'``).
         model: Model identifier to warm up.
         file_paths: Optional path or list of paths to pre-upload. Only used by
-            providers that keep a remote file store (currently ``google``) and
-            by scripts that choose to act on it.
+            providers that keep a remote file store (``google``,
+            ``anthropic``) and by scripts that choose to act on it.
         keep_alive: How long the model should stay resident once loaded, for
             the providers that have a residency concept (``ollama``,
             ``script``). Defaults to whatever was registered via
@@ -515,7 +517,7 @@ def warm_up(
         nothing to do or the warm-up failed.
     """
     # Registered here too: a process that only ever calls warm_up() would
-    # otherwise leave files uploaded to Google behind on exit.
+    # otherwise leave files uploaded to Google or Anthropic behind on exit.
     _register_cleanup()
 
     try:

@@ -117,7 +117,8 @@ def validate_files(
 
     ``'text'`` is always accepted: no provider exposes a native block for a
     ``.md`` or ``.csv``, so those are inlined into the prompt instead (Google
-    uploads them, which reaches the same place by a different route). Every
+    uploads them, which reaches the same place by a different route; Anthropic
+    puts them in the code execution container when the call runs code). Every
     other class must be one the provider declares, otherwise the file would be
     silently dropped or fed through as unreadable text, and the model would
     answer as though it had received it.
@@ -221,6 +222,24 @@ def get_mime_type(path: str) -> str:
     """
     mime, _ = mimetypes.guess_type(path)
     return mime or "application/octet-stream"
+
+
+def upload_cache_key(path: str) -> tuple[str, int, int]:
+    """Key a remote upload of a local file by path, size and modification time.
+
+    The path alone is not enough: a file edited on disk would still map to the
+    upload of its old content, and the model would answer about a version the
+    caller no longer has, with nothing in the response to say so. Size and the
+    nanosecond modification time change with any ordinary edit.
+
+    Args:
+        path: Path to the local file. It must exist.
+
+    Returns:
+        ``(absolute_path, size_in_bytes, mtime_ns)``.
+    """
+    stat = os.stat(path)
+    return os.path.abspath(path), stat.st_size, stat.st_mtime_ns
 
 
 def audio_format_name(path: str) -> str:

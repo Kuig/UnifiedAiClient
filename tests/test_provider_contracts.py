@@ -1814,7 +1814,8 @@ class TestEmptyPromptWithAnAttachment(FileFixtureCase):
             ProviderConfig(), api_key="k"
         )
         path = self.make(".png", b"\x89PNG")
-        content = provider._build_user_content("", [path])
+        with patch.object(provider, "_upload_file", side_effect=_fake_upload):
+            content = provider._build_user_content("", [path])
         self.assertTrue(all(block["type"] != "text" for block in content))
 
     def test_anthropic_still_inlines_a_text_attachment(self) -> None:
@@ -3214,6 +3215,78 @@ class TestHttpErrorClassification(ProviderRegistryIsolation):
         self.assertIn("Invalid API Key", str(ctx.exception))
 
 
+class TestMultipartAndDelete(unittest.TestCase):
+    """The two transports the Files API needs, on the same error rules."""
+
+    @staticmethod
+    def _response(body: bytes) -> MagicMock:
+        resp = MagicMock()
+        resp.read.return_value = body
+        resp.__enter__.return_value = resp
+        return resp
+
+    def test_multipart_body_carries_one_file_part(self) -> None:
+        from unified_ai_client.http import post_multipart
+
+        sent = []
+
+        def fake_urlopen(req, timeout=None):
+            sent.append(req)
+            return self._response(b'{"id": "file_1"}')
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result = post_multipart(
+                "http://example.test/v1/files", "file", 'a"b.png', b"\x89PNG",
+                "image/png", 10, {"x-api-key": "k"},
+            )
+
+        self.assertEqual(result, {"id": "file_1"})
+        req = sent[0]
+        content_type = req.get_header("Content-type")
+        self.assertTrue(content_type.startswith("multipart/form-data; boundary="))
+        boundary = content_type.split("boundary=", 1)[1]
+        body = req.data
+        self.assertTrue(body.startswith(f"--{boundary}\r\n".encode()))
+        self.assertTrue(body.endswith(f"\r\n--{boundary}--\r\n".encode()))
+        self.assertIn(b'name="file"; filename="a_b.png"', body)
+        self.assertIn(b"Content-Type: image/png\r\n\r\n\x89PNG\r\n", body)
+        self.assertEqual(req.get_header("X-api-key"), "k")
+
+    def test_both_classify_errors_like_post_json(self) -> None:
+        from unified_ai_client.exceptions import NonRetryableHttpError, ProviderHttpError
+        from unified_ai_client.http import delete, post_multipart
+
+        calls = (
+            lambda: post_multipart("http://example.test/v1/files", "file", "a.png",
+                                   b"x", "image/png", 10),
+            lambda: delete("http://example.test/v1/files/file_1", 10),
+        )
+        for send in calls:
+            with patch("urllib.request.urlopen",
+                       side_effect=_http_error(413, '{"error": {"message": "too big"}}')):
+                with self.assertRaises(NonRetryableHttpError) as ctx:
+                    send()
+            self.assertIn("too big", str(ctx.exception))
+            with patch("urllib.request.urlopen",
+                       side_effect=_http_error(503, '{"error": {"message": "busy"}}')):
+                with self.assertRaises(ProviderHttpError) as ctx:
+                    send()
+            self.assertNotIsInstance(ctx.exception, NonRetryableHttpError)
+
+    def test_delete_sends_the_delete_method(self) -> None:
+        from unified_ai_client.http import delete
+
+        sent = []
+
+        def fake_urlopen(req, timeout=None):
+            sent.append(req)
+            return self._response(b"{}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            delete("http://example.test/v1/files/file_1", 10)
+        self.assertEqual(sent[0].get_method(), "DELETE")
+
+
 class TestHttpErrorDetailExtraction(unittest.TestCase):
     """The body shapes the three APIs use, plus the ones they do not."""
 
@@ -3292,8 +3365,18 @@ def _capture_http_payload(name: str, config: ProviderConfig, **request_kwargs) -
     fields.update(request_kwargs)
     request = AiRequest(**fields)
     with patch.object(provider, "_post", side_effect=fake_post):
-        provider.call(request)
+        if name == "anthropic":
+            # Attachments are uploaded through the Files API before the post.
+            with patch.object(provider, "_upload_file", side_effect=_fake_upload):
+                provider.call(request)
+        else:
+            provider.call(request)
     return captured
+
+
+def _fake_upload(path: str, timeout: int | None = None) -> str:
+    """Stand-in for AnthropicProvider._upload_file: an id derived from the name."""
+    return f"file_{os.path.basename(path)}"
 
 
 def _ollama_options(config: ProviderConfig, **request_kwargs) -> dict:

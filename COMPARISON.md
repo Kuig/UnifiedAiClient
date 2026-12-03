@@ -33,7 +33,7 @@ for the same use case: calling LLM providers through a unified interface.
 | **Cost tracking** | ❌ | ✅ advanced | ❌ | ❌ |
 | **Proxy / gateway mode** | ❌ | ✅ | ❌ | ❌ |
 | **Stateless by design** | ✅ | ✅ | ✅ | ✅ |
-| **Remote file cleanup** | ✅ (Google uploads) | ✅ auto | n/a | n/a |
+| **Remote file cleanup** | ✅ (Google and Anthropic uploads) | ✅ auto | n/a | n/a |
 
 ## Where UnifiedAiClient Stands Out
 

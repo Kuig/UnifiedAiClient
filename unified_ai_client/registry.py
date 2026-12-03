@@ -400,8 +400,9 @@ def _record_loaded(provider_name: str, provider: BaseProvider, model: str) -> No
 def cleanup(*, unload_models: bool = True) -> None:
     """Release what the providers are holding.
 
-    Two kinds of resource: remote ones, such as files uploaded to Google, which
-    are deleted to free cloud quota; and local models a provider is holding
+    Two kinds of resource: remote ones, such as files uploaded to Google or to
+    Anthropic (and the files Anthropic's code execution produced), which are
+    deleted to free cloud storage; and local models a provider is holding
     resident, which are unloaded to free VRAM.
 
     Called automatically at process exit via atexit, so it also covers an

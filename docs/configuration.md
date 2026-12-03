@@ -228,8 +228,9 @@ SDK. Vertex AI, selected through `GOOGLE_GENAI_USE_VERTEXAI`, keeps its own defa
 
 ## Sharing the library between projects
 
-Provider configuration, cached provider instances, the list of loaded models and Google's
-uploaded files all live at module level, so their scope is the Python process.
+Provider configuration, cached provider instances, the list of loaded models and the files
+uploaded to Google and Anthropic all live at module level, so their scope is the Python
+process.
 
 ### Two projects in one process
 
@@ -240,7 +241,7 @@ state and both see it:
 |---|---|
 | `configure_provider()` settings | The last call wins for both. Options merge key by key, so a `timeout` or `url` set by B silently applies to A's calls. |
 | Cached provider instances | Built once, with the credentials found in the working directory at that moment. A second `secrets.json` with other keys is ignored until the instance is evicted. Environment variables still take precedence over the file. |
-| `cleanup()` | Unloads every model and deletes every Google upload tracked in the process, including those the other project still needs. The next call pays the reload or re-upload. |
+| `cleanup()` | Unloads every model and deletes every Google and Anthropic upload tracked in the process, including those the other project still needs. The next call pays the reload or re-upload. |
 | `set_verbosity()` | There is one logger, so the last setting wins. |
 
 A project meant to be imported by others should not call `configure_provider()`,

@@ -59,7 +59,7 @@ provider.
 |---|---|---|---|---|---|
 | `google` | ✅ Upload | ✅ Upload | ✅ Upload | ✅ Upload | ✅ Upload |
 | `openai` | ✅ base64 | ✅ base64 | ❌ Raises | ✅ Inlined | ✅ base64 |
-| `anthropic` | ✅ base64 | ❌ Raises | ❌ Raises | ✅ Inlined | ✅ base64 |
+| `anthropic` | ✅ Upload | ❌ Raises | ❌ Raises | ✅ Inlined | ✅ Upload |
 | `llamacpp` | ✅ base64 | ✅ base64 | ✅ base64 | ✅ Inlined | ❌ Raises |
 | `ollama` | ✅ base64 | ✅ base64 (WAV, MP3, FLAC) | ❌ Raises | ✅ Inlined | ❌ Raises |
 | `mistral` | ✅ base64 | ❌ Raises | ❌ Raises | ✅ Inlined | ❌ Raises |
@@ -77,6 +77,39 @@ Gemini and llama-server's ffmpeg decoder take. On `llamacpp` a video travels as 
 takes a while to reach the `ACTIVE` state after upload: raise `upload_poll_timeout` (15
 seconds by default) if the upload gives up before the file is ready. `ollama` has no
 field for video on `/api/chat`; extract frames and attach them as images instead.
+
+### Uploads and their lifetime
+
+`google` and `anthropic` upload each attachment once, through their Files APIs, and refer
+to it by id from then on: a file attached to a history entry is not sent again on every
+turn. The upload cache is keyed on the path, the size and the modification time, so a file
+edited on disk is uploaded again rather than served from its old content. `warm_up()` fills
+the same cache (see [Warm-up](warm-up.md)), and `cleanup()`, registered with `atexit`,
+deletes every upload.
+
+The two stores differ in one way that matters: a Gemini upload expires after 48 hours, an
+Anthropic file never does. It stays on the organisation's storage until something deletes
+it, so a process killed before its `atexit` handlers run (a `SIGKILL`, a crash of the
+interpreter) leaves its uploads behind. They can be listed and removed from the Anthropic
+Console or through `GET /v1/files` and `DELETE /v1/files/{id}`.
+
+### Attachments in the code execution container
+
+With `code_execution=True`, `anthropic` also places every attachment in the sandbox
+container, so the code can open it (under `$INPUT_DIR`), and the rules change accordingly:
+
+- Images and PDFs keep the block the model reads directly, and are in the container too.
+- Text files go to the container **only**: they are not inlined, so a large CSV meant for
+  the code is not also paid for in input tokens. The model reads it by running code.
+- Classes with no block of their own (audio, video, an `.xlsx`, a `.zip`, any unrecognised
+  extension) are accepted instead of raising, because they really reach the sandbox. The
+  model can only reach them through code, so whether it can make sense of one depends on
+  what the sandbox can open.
+
+This applies to the files of every user entry in `messages` as well, and to a container
+reused from the history. Files on an assistant entry keep the ordinary rules. On `google`
+code execution changes nothing here: every attachment is already an upload the model and
+its code can both read.
 
 ## The two rules
 
@@ -107,7 +140,8 @@ Three consequences worth knowing:
   nor `UnsupportedFileError` is retried: both would fail identically on every attempt,
   so the error surfaces at once instead of after the backoff budget.
 - Unrecognised file types raise rather than being guessed at as text. Read such a
-  file yourself and pass the content in `prompt`.
+  file yourself and pass the content in `prompt`, or, on `anthropic`, let code read it
+  (see [Attachments in the code execution container](#attachments-in-the-code-execution-container)).
 
 The `script` provider is exempt: it receives raw paths and decides for itself, since
 only the script knows what it can open. See

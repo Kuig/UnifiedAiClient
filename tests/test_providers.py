@@ -123,7 +123,9 @@ class ProviderRegistryIsolation(unittest.TestCase):
 
     Two more registries have the same problem and are restored here as well:
     ``registry._LOADED_MODELS``, which any ``call_ai()`` against a provider with
-    a residency concept writes to, and ``google._UPLOADED_FILES``. A leaked
+    a residency concept writes to, and the Files API registries
+    (``google._UPLOADED_FILES``, ``anthropic._UPLOADED_FILES`` and
+    ``anthropic._GENERATED_FILES``). A leaked
     entry in the first makes the atexit ``cleanup()`` chase a model that was
     never really loaded; one in the second makes a later test count an upload
     it did not make. ``registry._BUILT_PROVIDERS`` is restored for the same
@@ -134,15 +136,19 @@ class ProviderRegistryIsolation(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         from unified_ai_client import registry as _client
+        from unified_ai_client.providers import anthropic as _anthropic
         from unified_ai_client.providers import google as _google
         self._saved_configs = dict(_client._PROVIDER_CONFIGS)
         self._saved_providers = dict(_client._PROVIDERS)
         self._saved_loaded = set(_client._LOADED_MODELS)
         self._saved_built = set(_client._BUILT_PROVIDERS)
         self._saved_uploads = dict(_google._UPLOADED_FILES)
+        self._saved_anthropic_uploads = dict(_anthropic._UPLOADED_FILES)
+        self._saved_anthropic_generated = set(_anthropic._GENERATED_FILES)
 
     def tearDown(self) -> None:
         from unified_ai_client import registry as _client
+        from unified_ai_client.providers import anthropic as _anthropic
         from unified_ai_client.providers import google as _google
         _client._PROVIDER_CONFIGS.clear()
         _client._PROVIDER_CONFIGS.update(self._saved_configs)
@@ -154,6 +160,10 @@ class ProviderRegistryIsolation(unittest.TestCase):
         _client._BUILT_PROVIDERS.update(self._saved_built)
         _google._UPLOADED_FILES.clear()
         _google._UPLOADED_FILES.update(self._saved_uploads)
+        _anthropic._UPLOADED_FILES.clear()
+        _anthropic._UPLOADED_FILES.update(self._saved_anthropic_uploads)
+        _anthropic._GENERATED_FILES.clear()
+        _anthropic._GENERATED_FILES.update(self._saved_anthropic_generated)
         super().tearDown()
 
 
@@ -1386,6 +1396,226 @@ class TestGoogleUploadCache(ProviderRegistryIsolation):
         self.assertEqual(google_mod._UPLOADED_FILES, {})
 
 
+class TestAnthropicFilesApi(ProviderRegistryIsolation):
+    """Attachments go through the Files API once, and cleanup() deletes them.
+
+    Every test patches the transport functions in the adapter's own namespace,
+    so nothing reaches the network, and starts from empty registries (the
+    isolation base restores whatever a live test left there).
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unified_ai_client.providers import anthropic as anthropic_mod
+        self.mod = anthropic_mod
+        anthropic_mod._UPLOADED_FILES.clear()
+        anthropic_mod._GENERATED_FILES.clear()
+        self.tmpdir = tempfile.mkdtemp()
+        self.uploads: list[tuple] = []
+
+    def tearDown(self) -> None:
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        super().tearDown()
+
+    def _file(self, name: str, data: bytes = b"data") -> str:
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _provider(self):
+        from unified_ai_client.models import ProviderConfig
+        from unified_ai_client.providers.anthropic import AnthropicProvider
+        return AnthropicProvider(ProviderConfig(), api_key="k")
+
+    def _fake_multipart(self, url, field, filename, data, mime_type, timeout, headers):
+        self.uploads.append((url, field, filename, data, mime_type, headers))
+        return {"id": f"file_{len(self.uploads)}"}
+
+    def _call(self, **request_kwargs) -> dict:
+        """Run one call with the transport patched; return the payload posted."""
+        from unified_ai_client.models import AiRequest
+        provider = self._provider()
+        captured: dict = {}
+
+        def fake_post(payload, timeout):
+            captured.update(payload)
+            return {"content": [{"type": "text", "text": "ok"}], "usage": {}}
+
+        fields = {"provider": "anthropic", "model": "claude-haiku-5-5",
+                  "prompt": "hi", "timeout": 10}
+        fields.update(request_kwargs)
+        with patch.object(self.mod, "post_multipart", side_effect=self._fake_multipart), \
+                patch.object(provider, "_post", side_effect=fake_post):
+            provider.call(AiRequest(**fields))
+        return captured
+
+    def test_a_file_is_uploaded_once(self) -> None:
+        path = self._file("photo.png", b"\x89PNG")
+        provider = self._provider()
+        with patch.object(self.mod, "post_multipart", side_effect=self._fake_multipart):
+            first = provider._upload_file(path)
+            second = provider._upload_file(path)
+
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.uploads), 1)
+        url, field, filename, data, mime_type, headers = self.uploads[0]
+        self.assertTrue(url.endswith("/v1/files"))
+        self.assertEqual((field, filename, data, mime_type),
+                         ("file", "photo.png", b"\x89PNG", "image/png"))
+        self.assertEqual(headers["anthropic-beta"], "files-api-2025-04-14")
+
+    def test_an_edited_file_is_uploaded_again(self) -> None:
+        """Keyed on the path alone, the cache served the old content."""
+        path = self._file("notes.pdf", b"v1")
+        provider = self._provider()
+        with patch.object(self.mod, "post_multipart", side_effect=self._fake_multipart):
+            first = provider._upload_file(path)
+            with open(path, "wb") as f:
+                f.write(b"version two")
+            second = provider._upload_file(path)
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(self.uploads), 2)
+
+    def test_images_and_pdfs_are_sent_by_file_id(self) -> None:
+        png = self._file("photo.png", b"\x89PNG")
+        pdf = self._file("report.pdf", b"%PDF")
+        payload = self._call(file_path=[png, pdf])
+
+        content = payload["messages"][-1]["content"]
+        self.assertEqual(content[0], {"type": "image",
+                                      "source": {"type": "file", "file_id": "file_1"}})
+        self.assertEqual(content[1], {"type": "document",
+                                      "source": {"type": "file", "file_id": "file_2"}})
+        self.assertNotIn("base64", json.dumps(payload))
+        self.assertNotIn("container_upload", json.dumps(payload))
+
+    def test_text_is_still_inlined_without_code_execution(self) -> None:
+        csv = self._file("data.csv", b"a,b\n1,2\n")
+        payload = self._call(file_path=csv)
+        self.assertIn("a,b", json.dumps(payload))
+        self.assertEqual(self.uploads, [])
+
+    def test_code_execution_puts_text_in_the_container_only(self) -> None:
+        csv = self._file("data.csv", b"a,b\n1,2\n")
+        payload = self._call(file_path=csv, code_execution=True)
+
+        content = payload["messages"][-1]["content"]
+        self.assertEqual(content, [
+            {"type": "container_upload", "file_id": "file_1"},
+            {"type": "text", "text": "hi"},
+        ])
+
+    def test_an_image_under_code_execution_gets_both_blocks(self) -> None:
+        png = self._file("photo.png", b"\x89PNG")
+        payload = self._call(file_path=png, code_execution=True)
+
+        content = payload["messages"][-1]["content"]
+        self.assertEqual([b["type"] for b in content],
+                         ["image", "container_upload", "text"])
+        self.assertEqual(content[0]["source"]["file_id"], content[1]["file_id"])
+        self.assertEqual(len(self.uploads), 1)
+
+    def test_a_file_without_a_block_needs_code_execution(self) -> None:
+        from unified_ai_client.exceptions import UnsupportedFileError
+
+        xlsx = self._file("sheet.xlsx", b"PK")
+        with self.assertRaises(UnsupportedFileError):
+            self._call(file_path=xlsx)
+        self.assertEqual(self.uploads, [])
+
+        payload = self._call(file_path=xlsx, code_execution=True)
+        content = payload["messages"][-1]["content"]
+        self.assertEqual(content[0], {"type": "container_upload", "file_id": "file_1"})
+
+    def test_history_user_files_go_to_the_container_assistant_files_do_not(self) -> None:
+        csv = self._file("data.csv", b"a,b\n")
+        png = self._file("chart.png", b"\x89PNG")
+        history = [
+            {"role": "user", "content": "load this", "files": [csv]},
+            {"role": "assistant", "content": "here is a chart", "files": [png]},
+        ]
+        payload = self._call(messages=history, code_execution=True)
+
+        user, assistant = payload["messages"][0], payload["messages"][1]
+        self.assertIn("container_upload", [b["type"] for b in user["content"]])
+        self.assertEqual([b["type"] for b in assistant["content"]], ["image", "text"])
+
+    def test_warm_up_uploads_every_file_into_the_same_cache(self) -> None:
+        png = self._file("photo.png", b"\x89PNG")
+        xlsx = self._file("sheet.xlsx", b"PK")
+        provider = self._provider()
+        with patch.object(provider, "_get", return_value={"data": []}), \
+                patch.object(self.mod, "post_multipart", side_effect=self._fake_multipart):
+            self.assertIs(provider.warm_up("claude-haiku-5-5", [png, xlsx]), True)
+        self.assertEqual(len(self.uploads), 2)
+        self.assertEqual(len(self.mod._UPLOADED_FILES), 2)
+
+        payload = self._call(file_path=png)
+        self.assertEqual(len(self.uploads), 2, "call_ai() must reuse the warm-up upload")
+        self.assertEqual(payload["messages"][-1]["content"][0]["source"]["file_id"], "file_1")
+
+    def test_a_downloaded_file_is_tracked_even_when_the_download_fails(self) -> None:
+        from unified_ai_client.models import AiRequest
+        provider = self._provider()
+        request = AiRequest(provider="anthropic", model="m", prompt="p", timeout=10)
+        with patch.object(self.mod, "get_json", side_effect=RuntimeError("down")),                 self.assertLogs("unified_ai_client.providers.anthropic", "WARNING"):
+            provider._download_file("file_out", request)
+        self.assertIn("file_out", self.mod._GENERATED_FILES)
+
+    def test_cleanup_deletes_uploads_and_outputs_of_an_evicted_instance(self) -> None:
+        from unified_ai_client.registry import cleanup, configure_provider, get_provider
+
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}):
+            get_provider("anthropic")
+            self.mod._UPLOADED_FILES[("/tmp/a.png", 1, 1)] = "file_up"
+            self.mod._GENERATED_FILES.add("file_out")
+            # Evicted and not resolved again: cleanup() must rebuild it. The
+            # module function is patched, never an instance.
+            configure_provider("anthropic", timeout=120)
+            with patch.object(self.mod, "delete") as fake_delete:
+                cleanup(unload_models=False)
+
+        urls = sorted(call.args[0] for call in fake_delete.call_args_list)
+        self.assertEqual(urls, ["https://api.anthropic.com/v1/files/file_out",
+                                "https://api.anthropic.com/v1/files/file_up"])
+        self.assertEqual(self.mod._UPLOADED_FILES, {})
+        self.assertEqual(self.mod._GENERATED_FILES, set())
+
+    def test_a_failed_delete_keeps_its_entry_and_a_404_does_not(self) -> None:
+        from unified_ai_client.exceptions import NonRetryableHttpError
+
+        self.mod._UPLOADED_FILES[("/tmp/bad.png", 1, 1)] = "file_bad"
+        self.mod._UPLOADED_FILES[("/tmp/gone.png", 1, 1)] = "file_gone"
+        self.mod._GENERATED_FILES.add("file_ok")
+
+        def fake_delete(url, timeout, headers):
+            if url.endswith("file_bad"):
+                raise RuntimeError("storage service down")
+            if url.endswith("file_gone"):
+                raise NonRetryableHttpError(url, 404, "not found")
+
+        with patch.object(self.mod, "delete", side_effect=fake_delete):
+            with self.assertLogs("unified_ai_client.providers.anthropic", "DEBUG") as cm:
+                self._provider().cleanup()
+
+        self.assertEqual(self.mod._UPLOADED_FILES, {("/tmp/bad.png", 1, 1): "file_bad"})
+        self.assertEqual(self.mod._GENERATED_FILES, set())
+        self.assertTrue(any("file_bad" in line for line in cm.output))
+
+    def test_cleanup_without_a_key_sends_nothing(self) -> None:
+        from unified_ai_client.models import ProviderConfig
+        from unified_ai_client.providers.anthropic import AnthropicProvider
+
+        self.mod._GENERATED_FILES.add("file_out")
+        with patch.object(self.mod, "delete") as fake_delete:
+            AnthropicProvider(ProviderConfig(), api_key="").cleanup()
+        fake_delete.assert_not_called()
+        self.assertEqual(self.mod._GENERATED_FILES, {"file_out"})
+
+
 class TestOllamaOffline(unittest.TestCase):
     """Payload construction and response parsing, with _post intercepted."""
 
@@ -1899,6 +2129,60 @@ class TestCodeExecutionLive(RequiresCredential, unittest.TestCase):
         if not rounds:
             self.skipTest("the model answered without calling a tool")
         self.assertGreater(len(response.text), 0)
+
+
+class TestAnthropicFilesLive(RequiresCredential, ProviderRegistryIsolation):
+    """An attachment through the Files API, and its deletion by cleanup().
+
+    The container half was verified live with a one-off script on
+    claude-haiku-5-5, to keep the sandbox out of the suite like the rest of
+    code execution: a ``container_upload`` lands in ``$INPUT_DIR``
+    (``/files/input/<id>/<name>``) and the model finds it unprompted; the same
+    block re-sent with the history into a reused container is accepted; an
+    image block and a ``container_upload`` of the same ``file_id`` travel
+    together; and a file the code left in ``$OUTPUT_DIR`` answers 404 after
+    ``cleanup()``. ``/v1/messages`` takes a file source without a beta header.
+    """
+
+    def test_an_uploaded_image_is_read_and_then_deleted(self) -> None:
+        import struct
+        import zlib
+
+        from unified_ai_client import call_ai
+        from unified_ai_client.http import get_json
+        from unified_ai_client.providers import anthropic as anthropic_mod
+        from unified_ai_client.registry import get_provider
+
+        self._require_credential("anthropic_api_key")
+        anthropic_mod._UPLOADED_FILES.clear()
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+        rows = b"".join(b"\x00" + b"\xff\x00\x00" * 4 for _ in range(3))
+        fd, path = tempfile.mkstemp(suffix=".png")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 3, 8, 2, 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        try:
+            response = call_ai("anthropic", "claude-haiku-5-5",
+                               "What colour is this image? Answer in one word.",
+                               file_path=path, max_retries=0, timeout=120)
+            self.assertIn("red", response.text.lower())
+            file_ids = list(anthropic_mod._UPLOADED_FILES.values())
+            self.assertEqual(len(file_ids), 1)
+
+            provider = get_provider("anthropic")
+            provider.cleanup()
+            self.assertEqual(anthropic_mod._UPLOADED_FILES, {})
+            with self.assertRaises(Exception) as ctx:
+                get_json(f"{provider.base_url}/v1/files/{file_ids[0]}", 30,
+                         provider._files_headers())
+            self.assertEqual(getattr(ctx.exception, "code", None), 404)
+        finally:
+            os.unlink(path)
 
 
 class TestGoogleLive(RequiresCredential, unittest.TestCase):

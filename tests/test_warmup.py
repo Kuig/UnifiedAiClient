@@ -847,8 +847,9 @@ class TestWarmUpLive(RequiresCredential, unittest.TestCase):
             result = warm_up("google", "gemini-3.8-flash", tmp)
             self.assertIs(result, True)
             from unified_ai_client.providers import google as google_mod
+            from unified_ai_client.file_utils import upload_cache_key
             self.assertIn(
-                os.path.abspath(tmp),
+                upload_cache_key(tmp),
                 google_mod._UPLOADED_FILES,
                 "warm_up must leave the file in the same cache call_ai() reads",
             )
