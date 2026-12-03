@@ -117,7 +117,7 @@ class AnthropicProvider(BaseProvider):
     SUPPORTS_WEB_SEARCH: bool = True
 
     # The code_execution server tool: bash and file edits in a container that a
-    # later request can reuse. Verified against the documentation only.
+    # later request can reuse. Verified live on claude-haiku-5-5.
     SUPPORTS_CODE_EXECUTION: bool = True
 
     # tool_choice {"type": "none"}, documented on every current model.
