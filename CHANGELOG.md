@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-03
+
 ### Added
 
 - `call_ai(code_execution=True)` lets the model run code in its provider's own sandbox,
@@ -742,7 +744,8 @@ is the intended correction: that retry could never have succeeded.
 
 - First release. `call_ai()` as the single entry point, returning a normalised `AiResponse`.
 
-[Unreleased]: https://github.com/Kuig/UnifiedAiClient/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/Kuig/UnifiedAiClient/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Kuig/UnifiedAiClient/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/Kuig/UnifiedAiClient/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/Kuig/UnifiedAiClient/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/Kuig/UnifiedAiClient/compare/v0.8.1...v0.9.0
