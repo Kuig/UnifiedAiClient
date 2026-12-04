@@ -53,6 +53,13 @@ _FRACTION = re.compile(r"\.(\d+)")
 # The blobs a model is built from, as /api/show lists them in its Modelfile.
 _FROM_LINE = re.compile(r"^FROM\s+(\S.*?)\s*$", re.MULTILINE)
 
+# The FROM blobs of a resident model, keyed by the manifest digest /api/ps
+# reports. A digest names its manifest's content, so the entry never goes
+# stale, on any server; it spares the /api/show per resident model that every
+# spare_gpu attempt would otherwise repeat. Module-level only so the tests can
+# reset it with the other registries; losing it costs one request per model.
+_WEIGHTS_BY_DIGEST: dict[str, frozenset[str]] = {}
+
 _TRANSLATED_OPTIONS: dict[str, str] = {
     "context_size": "num_ctx",
     "max_tokens": "num_predict",
@@ -155,7 +162,7 @@ def _parse_time(value: Any) -> datetime | None:
 
 def _reuses(plan: GpuPlan | None) -> bool:
     """Whether a request reuses a resident instance, and must leave it as it is."""
-    return plan is not None and plan.reuse
+    return plan is not None and plan.action == "reuse"
 
 
 def _apply_spare_gpu(options: dict[str, Any], plan: GpuPlan | None) -> None:
@@ -173,7 +180,7 @@ def _apply_spare_gpu(options: dict[str, Any], plan: GpuPlan | None) -> None:
     """
     if plan is None:
         return
-    if plan.reuse:
+    if plan.action == "reuse":
         requested = options.get("num_ctx")
         dropped = sorted(k for k in options if k in _RUNNER_OPTIONS)
         for key in dropped:
@@ -191,7 +198,7 @@ def _apply_spare_gpu(options: dict[str, Any], plan: GpuPlan | None) -> None:
                 "Ollama: spare_gpu reuses the resident instance; not sending %s",
                 ", ".join(dropped),
             )
-    elif plan.cpu:
+    elif plan.action == "cpu":
         if options.get("num_gpu") not in (None, 0):
             _log.debug(
                 "Ollama: spare_gpu loads on the CPU; num_gpu=%s replaced by 0",
@@ -468,9 +475,11 @@ class OllamaProvider(BaseProvider):
         loaded = self.list_loaded_models(timeout=_PS_TIMEOUT)
         resident = self._find_resident(model, loaded)
         if resident is not None:
-            plan = GpuPlan(reuse=True, context_length=resident.context_length)
+            plan = GpuPlan("reuse", context_length=resident.context_length)
+        elif any((m.vram or 0) > 0 for m in loaded):
+            plan = GpuPlan("cpu")
         else:
-            plan = GpuPlan(cpu=any((m.vram or 0) > 0 for m in loaded))
+            plan = GpuPlan("load")
         _log.debug("Ollama spare_gpu plan for '%s': %s", model, plan)
         return plan
 
@@ -493,7 +502,20 @@ class OllamaProvider(BaseProvider):
         wanted = self._weights(model)
         if not wanted:
             return None
-        return next((e for e in loaded if self._weights(e.id) == wanted), None)
+        return next((e for e in loaded if self._resident_weights(e) == wanted), None)
+
+    def _resident_weights(self, entry: LoadedModel) -> frozenset[str] | None:
+        """The ``FROM`` blobs of a resident model, cached by its digest."""
+        if entry.digest and entry.digest in _WEIGHTS_BY_DIGEST:
+            return _WEIGHTS_BY_DIGEST[entry.digest]
+        weights = self._weights(entry.id)
+        if entry.digest and weights:
+            _WEIGHTS_BY_DIGEST[entry.digest] = weights
+        return weights
+
+    def _model_key(self, model: str) -> str:
+        """A model name as ``/api/ps`` lists it: lower case, ``:latest`` when untagged."""
+        return _model_key(model)
 
     def _weights(self, model: str) -> frozenset[str] | None:
         """The blob names of the ``FROM`` lines of a model's Modelfile.

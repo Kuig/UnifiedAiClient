@@ -6,12 +6,12 @@ import logging
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from unified_ai_client.http import is_reachable
-from unified_ai_client.models import ProviderConfig, ProviderInfo
+from unified_ai_client.models import LoadedModel, ProviderConfig, ProviderInfo
 from unified_ai_client.providers.base import BaseProvider
 
 _log = logging.getLogger("unified_ai_client.registry")
@@ -339,14 +339,45 @@ def list_providers(*, probe_local: bool = True) -> list[ProviderInfo]:
     return [
         ProviderInfo(
             name=name,
-            local=_PROVIDER_SPECS[name].api_key_name is None,
+            local=not provider_class.REMOTE,
             requires_api_key=_PROVIDER_SPECS[name].api_key_name is not None,
-            file_types=provider_class.SUPPORTED_FILE_TYPES,
-            supports_unload=provider_class.SUPPORTS_UNLOAD,
-            supports_embeddings=provider_class.SUPPORTS_EMBEDDINGS,
+            capabilities=provider_class.capabilities(),
         )
         for name, provider_class in available.items()
     ]
+
+
+def list_loaded_models(provider: str, *, timeout: int | None = None) -> list[LoadedModel]:
+    """List the models a provider holds in memory on this machine, and where.
+
+    Queries the provider live, so the answer is the state of the moment and
+    may be stale a second later. A cloud provider holds nothing here and
+    answers ``[]`` without a request. Errors are not swallowed: an empty list
+    would read as "nothing is loaded".
+
+    Each entry's ``owned`` says whether this process will release it at exit,
+    read from the set ``cleanup()`` drains, which is why this lives here
+    rather than in ``client.py``.
+
+    Args:
+        provider: Provider name.
+        timeout: Seconds to wait. ``None`` uses the provider's configured
+            timeout.
+
+    Returns:
+        One ``LoadedModel`` per resident model.
+
+    Raises:
+        ValueError: If the provider is unknown.
+        UnsupportedOperationError: If the provider runs models locally but
+            cannot report them (``lmstudio``, ``llamacpp``, ``script``).
+    """
+    name = provider.strip().lower()
+    prov = get_provider(name)
+    loaded = prov.list_loaded_models(timeout=timeout)
+    with _LOADED_MODELS_LOCK:
+        owned = {prov._model_key(m) for p, m in _LOADED_MODELS if p == name}
+    return [replace(m, owned=prov._model_key(m.id) in owned) for m in loaded]
 
 
 def _provider_class(spec: ProviderSpec) -> type[BaseProvider]:

@@ -116,9 +116,6 @@ class OpenAiCompatProvider(BaseProvider):
     """
 
     LAZY_MODEL_LOAD: bool = False
-
-    # A cloud endpoint, unless a subclass serves from this machine.
-    REMOTE: bool = True
     """Whether this endpoint defers loading the model until first inference.
 
     True only for the local servers, LM Studio and llama.cpp, where a metadata
@@ -128,6 +125,9 @@ class OpenAiCompatProvider(BaseProvider):
     servers are local, which is why the default is False and a paid endpoint
     must never set it.
     """
+
+    # A cloud endpoint, unless a subclass serves from this machine.
+    REMOTE: bool = True
 
     def __init__(self, config: ProviderConfig, api_key: str = "") -> None:
         """Initialize the provider.

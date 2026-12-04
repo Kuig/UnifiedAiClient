@@ -341,6 +341,7 @@ contain the following fields:
 | `logprobs` | `array \| null` | ❌ No | One `{"token", "logprob", "top_logprobs": [{"token", "logprob"}]}` object per generated token, when `logprobs` was requested. Omitted, the caller receives an empty list and a warning. |
 | `grounding` | `object \| null` | ❌ No | When `web_search` was requested: `{"queries": [string], "sources": [{"url", "title"}], "search_suggestions": string \| null}`, every key optional. An empty object means the model answered without searching. Omitted, the caller receives an empty `Grounding` and a warning. |
 | `code_execution` | `object \| null` | ❌ No | When `code_execution` was requested: `{"runs": [{"language", "code", "output", "error", "status"}], "files": [{"name", "mime_type", "data_base64"}], "container_id": string \| null}`, every key optional. `status` is `"ok"` (the default), `"error"`, `"timeout"` or `"pending"`; a file whose `data_base64` does not decode reaches the caller with no data and a warning. An empty object means the model ran no code. Omitted, the caller receives an empty `CodeExecution` and a warning. |
+| `spare_gpu` | `string \| null` | ❌ No | When `spare_gpu` was requested, what the script did with it: `"reuse"`, `"cpu"`, `"load"`, `"remote"` or `"delegated"`, with the meanings of `AiResponse.spare_gpu`. Omitted, the caller receives `"delegated"`; any other value is dropped with a warning. Ignored when `spare_gpu` was not requested. |
 
 The `text` field is the only mandatory field. Scripts that do not track token usage
 or reasoning may omit those fields entirely. If tool calls are returned, `text` may
@@ -627,7 +628,9 @@ The following fields are passed for completeness but many scripts will not use t
   A script that loads models itself should do the same: reuse a model already in memory
   as it is, and load a new one on the CPU while another model holds the GPU. Such a
   script must not release, on `unload`, a model it found already loaded: that model
-  belongs to someone else.
+  belongs to someone else. Report what was done in the optional `spare_gpu` output
+  field; a script relaying through `call_ai()` can copy `AiResponse.spare_gpu` there
+  as it is.
 
 ---
 

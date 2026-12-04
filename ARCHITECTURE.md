@@ -29,8 +29,8 @@ provider speaks HTTP through `urllib` from the standard library.
 unified_ai_client/
 ├── __init__.py           # Public API exports
 ├── client.py             # call_ai(), get_embedding(s)(), warm_up(), preload_model(), list_*models() facade
-├── registry.py           # get_provider(), configure_provider(), list_providers(), cleanup(), the four registries
-├── models.py             # AiRequest, EmbeddingRequest, AiResponse, LoadedModel, ProviderConfig dataclasses
+├── registry.py           # get_provider(), configure_provider(), list_providers(), list_loaded_models(), cleanup(), the four registries
+├── models.py             # AiRequest, EmbeddingRequest, AiResponse, Capabilities, LoadedModel, ProviderConfig dataclasses
 ├── file_utils.py         # classify_file, validate_files, encode_file_base64, ...
 ├── exceptions.py         # NonRetryableError and its family, ProviderHttpError, ContextLengthError, ModelRefusalError
 ├── config.py             # load_secrets(), load_config() (utility)
@@ -78,7 +78,9 @@ its credential (or an explicit `url`), a local server by a one second probe of t
 the adapter's `PROBE_PATH`, and `script` not at all, having nothing to check. A provider that
 fails the test is never imported, so a machine with no Google key never loads Google's SDK.
 `list_models()` is the opposite case and lives in `client.py`: it reaches the provider only
-through `get_provider()`.
+through `get_provider()`. `list_loaded_models()` lives here although it goes through
+`get_provider()`, because it also reads the set of models `cleanup()` will release, to tell
+the caller which resident models are its own.
 
 One invariant runs through the model listing: **`None` means unknown, never `False`.** An
 endpoint such as `/v1/models` reports an id and nothing else, and filling the gaps from model

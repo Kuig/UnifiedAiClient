@@ -39,10 +39,11 @@ from unified_ai_client import (  # noqa: E402
     get_embeddings,
     list_loaded_models,
     preload_model,
+    unload_model,
     warm_up,
 )
 from unified_ai_client import registry  # noqa: E402
-from unified_ai_client.models import LoadedModel  # noqa: E402
+from unified_ai_client.models import GpuPlan, LoadedModel  # noqa: E402
 from unified_ai_client.providers.ollama import OllamaProvider, _model_key  # noqa: E402
 
 _GB = 1024 ** 3
@@ -50,12 +51,16 @@ _GB = 1024 ** 3
 
 def _ps_entry(
     name: str, *, size: int = 4 * _GB, vram: int = 4 * _GB, ctx: int = 8192,
-    digest: str = "d0",
+    digest: str | None = None,
 ) -> dict:
-    """One /api/ps entry, shaped as Ollama returns it."""
+    """One /api/ps entry, shaped as Ollama returns it.
+
+    The digest defaults to one per name, as on a real server: the weights
+    cache is keyed by it, so two models sharing one would share their blobs.
+    """
     return {
         "name": name, "model": name, "size": size, "size_vram": vram,
-        "digest": digest, "context_length": ctx,
+        "digest": digest or f"d-{name}", "context_length": ctx,
         "expires_at": "2026-12-03T10:15:30.123456789+01:00",
     }
 
@@ -167,6 +172,29 @@ class TestListLoadedModels(ProviderRegistryIsolation):
         with patch.object(OllamaProvider, "_get", side_effect=urllib.error.URLError("down")):
             with self.assertRaises(urllib.error.URLError):
                 list_loaded_models("ollama")
+
+    def test_a_model_this_process_loaded_is_owned(self) -> None:
+        """Recorded as the caller wrote it, found under the name /api/ps uses."""
+        fake = FakeOllama([_ps_entry("gemma4:latest"), _ps_entry("caller:latest")])
+        with fake.patched():
+            call_ai("ollama", "Gemma4", "hi")
+            owned = {m.id: m.owned for m in list_loaded_models("ollama")}
+        self.assertEqual(owned, {"gemma4:latest": True, "caller:latest": False})
+
+    def test_a_model_only_reused_is_not_owned(self) -> None:
+        fake = FakeOllama([_ps_entry("gemma4:latest")])
+        with fake.patched():
+            call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+            [model] = list_loaded_models("ollama")
+        self.assertIs(model.owned, False)
+
+    def test_an_unloaded_model_is_no_longer_owned(self) -> None:
+        fake = FakeOllama([_ps_entry("gemma4:latest")])
+        with fake.patched():
+            call_ai("ollama", "gemma4", "hi")
+            unload_model("ollama", "gemma4")
+            [model] = list_loaded_models("ollama")
+        self.assertIs(model.owned, False)
 
     def test_names_compare_as_the_server_lists_them(self) -> None:
         self.assertEqual(_model_key("Gemma4"), "gemma4:latest")
@@ -286,6 +314,41 @@ class TestSpareGpuChat(ProviderRegistryIsolation):
         self.assertEqual(endpoint, "/api/generate")
         self.assertEqual(payload["options"]["num_gpu"], 0)
 
+    def test_the_response_says_what_was_done(self) -> None:
+        cases = (
+            ([], "load"),
+            ([_ps_entry("caller:latest")], "cpu"),
+            ([_ps_entry("gemma4:latest")], "reuse"),
+        )
+        for ps, expected in cases:
+            with self.subTest(expected=expected), FakeOllama(ps).patched():
+                response = call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+                self.assertEqual(response.spare_gpu, expected)
+        with FakeOllama([]).patched():
+            self.assertIsNone(call_ai("ollama", "gemma4", "hi").spare_gpu)
+
+    def test_the_response_reports_the_attempt_that_answered(self) -> None:
+        fake = FakeOllama(
+            [[_ps_entry("caller:latest")], [_ps_entry("gemma4:latest", vram=0)]],
+            post_errors=[urllib.error.URLError("reset")],
+        )
+        with fake.patched():
+            response = call_ai("ollama", "gemma4", "hi", spare_gpu=True,
+                               max_retries=1, retry_base_delay=0)
+        self.assertEqual(response.spare_gpu, "reuse")
+
+    def test_a_resident_models_weights_are_asked_once(self) -> None:
+        """Cached by digest: the blobs a digest names never change."""
+        fake = FakeOllama([_ps_entry("gemma4:e2b")],
+                          weights={"gemma4:e2b": "sha256-w", "my-tool": "sha256-x"})
+        self._call(fake, model="my-tool")
+        self._call(fake, model="my-tool")
+        self.assertEqual(fake.shows, ["my-tool", "gemma4:e2b", "my-tool"])
+
+    def test_a_plan_names_a_known_action(self) -> None:
+        with self.assertRaises(ValueError):
+            GpuPlan("gpu")
+
     def test_without_the_flag_nothing_is_asked(self) -> None:
         fake = FakeOllama([_ps_entry("caller:latest")])
         with fake.patched():
@@ -402,6 +465,36 @@ class TestSpareGpuOtherProviders(ProviderRegistryIsolation):
             call_ai("openai", "gpt-x", "hi", spare_gpu=True)
         self.assertEqual(payloads[0], payloads[1])
 
+    def test_a_cloud_provider_reports_remote(self) -> None:
+        from unified_ai_client.providers.openai import OpenAiProvider
+
+        configure_provider("openai", url="http://gateway.invalid")
+        reply = {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+        with patch.object(OpenAiProvider, "_post", return_value=reply):
+            response = call_ai("openai", "gpt-x", "hi", spare_gpu=True)
+        self.assertEqual(response.spare_gpu, "remote")
+
+    def test_a_script_reports_its_own_outcome(self) -> None:
+        """Its value wins; left out it is delegated; an unknown one is dropped."""
+        cases = (({"spare_gpu": "reuse"}, "reuse"), ({}, "delegated"),
+                 ({"spare_gpu": "gpu"}, "delegated"))
+        for extra, expected in cases:
+            with self.subTest(reply=extra),                     patch("unified_ai_client.providers.script._run_script",
+                          return_value={"text": "ok", **extra}),                     patch("unified_ai_client.providers.script._resolve_interpreter",
+                          return_value=["tool"]):
+                if extra.get("spare_gpu") == "gpu":
+                    with self.assertLogs("unified_ai_client.providers.script", "WARNING"):
+                        response = call_ai("script", "tool.py", "hi", spare_gpu=True)
+                else:
+                    response = call_ai("script", "tool.py", "hi", spare_gpu=True)
+                self.assertEqual(response.spare_gpu, expected)
+
+    def test_a_script_outcome_is_ignored_unless_asked(self) -> None:
+        with patch("unified_ai_client.providers.script._run_script",
+                   return_value={"text": "ok", "spare_gpu": "reuse"}),                 patch("unified_ai_client.providers.script._resolve_interpreter",
+                      return_value=["tool"]):
+            self.assertIsNone(call_ai("script", "tool.py", "hi").spare_gpu)
+
     def test_a_script_receives_the_flag(self) -> None:
         sent: list[dict] = []
 
@@ -462,10 +555,12 @@ class TestSpareGpuLive(ProviderRegistryIsolation):
         self.assertIsNotNone(before, "the preloaded model must be listed")
         self.assertEqual(before.context_length, 4096)
 
-        call_ai("ollama", self._model, "Say OK.", max_tokens=1, spare_gpu=True,
-                extra_options={"context_size": 2048})
+        response = call_ai("ollama", self._model, "Say OK.", max_tokens=1, spare_gpu=True,
+                           extra_options={"context_size": 2048})
+        self.assertEqual(response.spare_gpu, "reuse")
         after = self._resident()
         self.assertIsNotNone(after)
+        self.assertIs(after.owned, False, "preloaded behind the library's back")
         self.assertEqual(after.context_length, 4096)
         self.assertEqual(after.placement, before.placement)
         remaining = after.expires_at - datetime.now(timezone.utc)

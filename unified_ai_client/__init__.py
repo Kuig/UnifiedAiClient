@@ -3,7 +3,6 @@ from unified_ai_client.client import (
     call_ai,
     get_embedding,
     get_embeddings,
-    list_loaded_models,
     list_models,
     preload_model,
     warm_up,
@@ -12,6 +11,7 @@ from unified_ai_client.registry import (
     cleanup,
     configure_provider,
     get_provider,
+    list_loaded_models,
     list_providers,
     unload_model,
 )
@@ -34,6 +34,7 @@ from unified_ai_client.verbosity import set_verbosity
 from unified_ai_client.models import (
     AiResponse,
     AiRequest,
+    Capabilities,
     CodeExecution,
     CodeFile,
     CodeRun,
@@ -83,6 +84,7 @@ __all__ = [
     "AiRequest",
     "ProviderConfig",
     "ProviderInfo",
+    "Capabilities",
     "ModelInfo",
     "LoadedModel",
     "BaseProvider",

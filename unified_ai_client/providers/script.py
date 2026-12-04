@@ -241,7 +241,28 @@ class ScriptProvider(BaseProvider):
             logprobs=self._collect_logprobs(request, data.get("logprobs")),
             grounding=self._script_grounding(request, data),
             code_execution=self._script_code_execution(request, data),
+            spare_gpu=self._script_spare_gpu(request, data),
         )
+
+    def _script_spare_gpu(self, request: AiRequest, data: dict[str, Any]) -> str | None:
+        """Read the optional ``spare_gpu`` outcome of a script's reply.
+
+        Only the script knows what it did with the flag. Left out, it is
+        ``None`` here and ``call_ai()`` reports ``"delegated"``; a value outside
+        ``GpuPlan.ACTIONS`` is dropped with a warning rather than passed on.
+        """
+        if request.spare_gpu is None:
+            return None
+        raw = data.get("spare_gpu")
+        if raw is None:
+            return None
+        if raw not in GpuPlan.ACTIONS:
+            _log.warning(
+                "Script '%s' returned spare_gpu %r, not one of %s; ignored",
+                request.model, raw, ", ".join(sorted(GpuPlan.ACTIONS)),
+            )
+            return None
+        return raw
 
     def _script_code_execution(
         self, request: AiRequest, data: dict[str, Any]

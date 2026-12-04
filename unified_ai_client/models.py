@@ -1,7 +1,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 DEFAULT_TIMEOUT = 300
 """Seconds a request may take when neither the call nor the configuration sets one."""
@@ -236,6 +236,13 @@ class AiResponse:
             when the call asked for ``code_execution``, ``None`` otherwise. An
             empty ``CodeExecution`` means the model answered without running
             any.
+        spare_gpu: What ``spare_gpu=True`` did on the attempt that answered,
+            ``None`` when the call did not ask for it. ``"reuse"``: the model
+            was already in memory and was used where it was. ``"cpu"``: it was
+            loaded on the CPU, beside a model holding GPU memory. ``"load"``: it
+            was loaded normally, with nobody on the GPU to spare. ``"remote"``:
+            a cloud provider, which loads nothing on this machine.
+            ``"delegated"``: a script got the flag and reported nothing back.
     """
     text: str
     input_tokens: int = 0
@@ -248,6 +255,45 @@ class AiResponse:
     logprobs: list[TokenLogprob] | None = None
     grounding: Grounding | None = None
     code_execution: CodeExecution | None = None
+    spare_gpu: str | None = None
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """What a provider accepts, as declared by its adapter.
+
+    Returned by ``BaseProvider.capabilities()`` and carried by ``ProviderInfo``.
+    A property of the provider, not of a model: a capability listed here can
+    still be refused by a model that lacks it, which ``ModelInfo`` may say.
+
+    Attributes:
+        file_types: Attachment classes it carries natively (``'image'``,
+            ``'audio'``, ``'video'``, ``'document'``). Text files are always
+            accepted and never listed. Empty for ``script``, which declares
+            nothing: only the script knows what it can open.
+        file_extensions: For a class whose endpoint decodes only some of its
+            extensions, the extensions it takes, for chat and embeddings alike.
+            A class absent here takes every extension ``classify_file()``
+            assigns to it.
+        embedding_file_types: File classes it can embed beside text.
+        embeddings: Whether ``get_embedding()`` and ``get_embeddings()`` work.
+        unload: Whether it keeps a model resident and can release it.
+        logprobs: Whether ``call_ai(logprobs=...)`` is honoured.
+        web_search: Whether ``call_ai(web_search=True)`` is honoured.
+        code_execution: Whether ``call_ai(code_execution=True)`` is honoured.
+        spare_gpu: Whether ``spare_gpu=True`` is honoured: true for a cloud
+            provider, which loads nothing on this machine, and for a local one
+            that can steer where a model loads.
+    """
+    file_types: frozenset[str]
+    file_extensions: dict[str, frozenset[str]] = field(default_factory=dict, hash=False)
+    embedding_file_types: frozenset[str] = frozenset()
+    embeddings: bool = False
+    unload: bool = False
+    logprobs: bool = False
+    web_search: bool = False
+    code_execution: bool = False
+    spare_gpu: bool = False
 
 
 @dataclass(frozen=True)
@@ -260,19 +306,13 @@ class ProviderInfo:
             a subprocess), False for a cloud endpoint.
         requires_api_key: Whether this provider needs a credential. A cloud
             provider listed here has one, or an explicit ``url``.
-        file_types: Attachment classes it carries natively (``'image'``,
-            ``'audio'``, ``'video'``, ``'document'``). Text files are always accepted and
-            never listed. Empty for ``script``, which declares nothing: only the
-            script knows what it can open.
-        supports_unload: Whether it keeps a model resident and can release it.
-        supports_embeddings: Whether ``get_embedding()`` is implemented.
+        capabilities: What it accepts, as ``BaseProvider.capabilities()``
+            reports it.
     """
     name: str
     local: bool
     requires_api_key: bool
-    file_types: frozenset[str]
-    supports_unload: bool
-    supports_embeddings: bool
+    capabilities: Capabilities
 
 
 @dataclass(frozen=True)
@@ -320,6 +360,9 @@ class LoadedModel:
             timezone-aware. A model loaded with ``keep_alive=-1`` reports a
             date centuries away.
         digest: The model's digest, shared by every tag of the same model.
+        owned: Whether this process will release it: it is among the models
+            ``cleanup()`` unloads at exit. False for a model another process
+            loaded, and for one this process only reused under ``spare_gpu``.
     """
     id: str
     provider: str
@@ -328,6 +371,7 @@ class LoadedModel:
     context_length: int | None = None
     expires_at: datetime | None = None
     digest: str | None = None
+    owned: bool = False
 
     @property
     def placement(self) -> str | None:
@@ -349,19 +393,33 @@ class GpuPlan:
     """How one request with ``spare_gpu=True`` treats the local GPU. Internal.
 
     Built by ``BaseProvider._plan_spare_gpu()`` right before each attempt and
-    carried on the request, so the adapter only translates it.
+    carried on the request, so the adapter only translates it. Its ``action``
+    is also what ``AiResponse.spare_gpu`` reports.
 
     Attributes:
-        reuse: The model is already resident: send nothing that would make
-            the server reload or move it (load options, ``keep_alive``).
-        cpu: The model is not resident and another one holds GPU memory: load
-            it on the CPU only.
-        context_length: With ``reuse``, the resident instance's context window,
-            sent back unchanged so the server does not reload it.
+        action: One of ``ACTIONS``. ``"reuse"``: the model is already resident,
+            so send nothing that would make the server reload or move it (load
+            options, ``keep_alive``). ``"cpu"``: it is not resident and another
+            model holds GPU memory, so load it on the CPU only. ``"load"``: it
+            is not resident and the GPU is free, so load it normally.
+            ``"remote"``: a cloud provider, nothing to plan. ``"delegated"``: the
+            adapter hands the flag on (``script``) and the decision with it.
+        context_length: With ``"reuse"``, the resident instance's context
+            window, sent back unchanged so the server does not reload it.
+
+    Raises:
+        ValueError: On an action outside ``ACTIONS``.
     """
-    reuse: bool = False
-    cpu: bool = False
+    ACTIONS: ClassVar[frozenset[str]] = frozenset(
+        {"reuse", "cpu", "load", "remote", "delegated"}
+    )
+
+    action: str
     context_length: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.action not in self.ACTIONS:
+            raise ValueError(f"Unknown spare_gpu action {self.action!r}.")
 
 
 @dataclass

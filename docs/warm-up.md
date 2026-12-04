@@ -190,6 +190,11 @@ A model reused this way is not recorded for release, so `cleanup()` at the tool'
 leaves it loaded. `warm_up()` and `preload_model()` send nothing at all for a resident
 model, and `warm_up()` returns `True`, since the model is ready.
 
+`AiResponse.spare_gpu` says which outcome the answering attempt had: `"reuse"`, `"cpu"`
+or `"load"` on Ollama, `"remote"` on a cloud provider, and on a script whatever it
+reported, `"delegated"` when it reported nothing. A tool can tell from it why an answer
+was slow (`"cpu"`), or log that it ran on its caller's model (`"reuse"`).
+
 | Provider | `spare_gpu=True` |
 |---|---|
 | `ollama` | Planned as above |
@@ -227,10 +232,12 @@ tool needs to offer "use the model my caller is using":
 from unified_ai_client import list_loaded_models
 
 for m in list_loaded_models("ollama"):
-    print(m.id, m.placement, m.context_length, m.expires_at)
+    print(m.id, m.placement, m.context_length, m.expires_at, m.owned)
 ```
 
-`placement` is `"gpu"`, `"cpu"` or `"split"`. Cloud providers answer `[]`, and `lmstudio`,
+`placement` is `"gpu"`, `"cpu"` or `"split"`. `owned` is `True` for a model this process
+will release at exit, the ones `cleanup()` unloads, and `False` for the rest: those another
+process loaded, and those this one only reused under `spare_gpu`. Cloud providers answer `[]`, and `lmstudio`,
 `llamacpp` and `script` raise `UnsupportedOperationError`, since they hold models this
 library cannot see. The server does not know which loaded model belongs to the caller. A
 reasonable guess is the chat model on the GPU with the latest `expires_at`, leaving out

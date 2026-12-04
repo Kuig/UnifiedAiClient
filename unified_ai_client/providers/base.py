@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from unified_ai_client.models import (
         AiRequest,
         AiResponse,
+        Capabilities,
         CodeExecution,
         CodeFile,
         CodeRun,
@@ -131,8 +132,8 @@ class BaseProvider(ABC):
     True for a cloud endpoint. Read where "nothing is loaded here" is the whole
     answer: ``list_loaded_models()`` returns ``[]`` and ``spare_gpu`` is honoured
     by doing nothing. False is the safe default, since it makes both refuse
-    rather than claim something about a server they cannot see. Kept in step
-    with the ``local`` field of ``list_providers()`` by a contract test.
+    rather than claim something about a server they cannot see. The ``local``
+    field of ``list_providers()`` is derived from it.
     """
 
     SUPPORTS_SPARE_GPU: bool = False
@@ -843,6 +844,34 @@ class BaseProvider(ABC):
             )
         return vectors
 
+    @classmethod
+    def capabilities(cls) -> Capabilities:
+        """What this provider accepts, read from the flags its adapter declares.
+
+        The one place the declarations become public: ``list_providers()``
+        reports this, and a test keeps every public class attribute either
+        mapped here or explicitly excluded, so a new flag cannot stay hidden.
+        A classmethod, so it needs no instance and no credential.
+
+        Returns:
+            A ``Capabilities`` holding copies of the declared values.
+        """
+        from unified_ai_client.models import Capabilities
+
+        return Capabilities(
+            file_types=frozenset(cls.SUPPORTED_FILE_TYPES),
+            file_extensions={
+                kind: frozenset(exts) for kind, exts in cls.SUPPORTED_EXTENSIONS.items()
+            },
+            embedding_file_types=frozenset(cls.SUPPORTED_EMBEDDING_FILE_TYPES),
+            embeddings=cls.SUPPORTS_EMBEDDINGS,
+            unload=cls.SUPPORTS_UNLOAD,
+            logprobs=cls.SUPPORTS_LOGPROBS,
+            web_search=cls.SUPPORTS_WEB_SEARCH,
+            code_execution=cls.SUPPORTS_CODE_EXECUTION,
+            spare_gpu=cls.REMOTE or cls.SUPPORTS_SPARE_GPU,
+        )
+
     def list_models(self, *, timeout: int | None = None) -> list[ModelInfo]:
         """List the models this provider offers, with what is known about each.
 
@@ -898,9 +927,10 @@ class BaseProvider(ABC):
         """Decide how a ``spare_gpu=True`` request treats the local GPU.
 
         Called by ``client.py`` right before each attempt, so a retry sees the
-        server as it is then. The default plans nothing, which is right for a
-        cloud provider and for ``script``, whose payload carries the flag and
-        leaves the decision to the script.
+        server as it is then. The default plans nothing: ``"remote"`` for a
+        cloud provider, which loads nothing on this machine, ``"delegated"``
+        otherwise, which is right for ``script``, whose payload carries the flag
+        and leaves the decision to the script.
 
         Args:
             model: The model the request is for.
@@ -910,7 +940,23 @@ class BaseProvider(ABC):
         """
         from unified_ai_client.models import GpuPlan
 
-        return GpuPlan()
+        return GpuPlan("remote" if self.REMOTE else "delegated")
+
+    def _model_key(self, model: str) -> str:
+        """A model name in the form this provider's server reports it.
+
+        Two names with the same key are the same model, which is how a model
+        recorded under the name a caller passed is found again in
+        ``list_loaded_models()``. The default only strips whitespace; a server
+        with name defaults of its own overrides it.
+
+        Args:
+            model: A model name as a caller or the server wrote it.
+
+        Returns:
+            The comparable form of the name.
+        """
+        return model.strip()
 
     def warm_up(
         self,

@@ -16,6 +16,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -4525,7 +4526,12 @@ class TestLoadedModelsSupportMatrix(unittest.TestCase):
         self.assertEqual(set(self._LISTING), set(_PROVIDER_CLASSES))
 
     def test_remote_agrees_with_list_providers(self) -> None:
-        """REMOTE and the `local` of list_providers() are one notion, two places."""
+        """REMOTE agrees with the credential gate of list_providers().
+
+        `local` is derived from REMOTE, but which providers are checked for a
+        key and which are probed still follows `api_key_name`: the two must
+        not disagree on what runs on this machine.
+        """
         from unified_ai_client.registry import _PROVIDER_SPECS
 
         for name in _PROVIDER_CLASSES:
@@ -4553,6 +4559,103 @@ class TestLoadedModelsSupportMatrix(unittest.TestCase):
                 else:
                     with self.assertRaises(UnsupportedOperationError):
                         prov.list_loaded_models()
+
+
+class TestCapabilities(unittest.TestCase):
+    """capabilities() is where every declared flag becomes public.
+
+    ProviderInfo once carried three flags by hand, and six declared after it
+    never reached a consumer. These tests make that impossible to repeat: every
+    public attribute of BaseProvider is either mapped onto a Capabilities field
+    here or excluded with a reason, and a capability flag declared only on a
+    subclass, where this scan cannot see it, fails too.
+    """
+
+    # BaseProvider attribute -> the Capabilities field it becomes.
+    _MAPPED = {
+        "SUPPORTED_FILE_TYPES": "file_types",
+        "SUPPORTED_EXTENSIONS": "file_extensions",
+        "SUPPORTED_EMBEDDING_FILE_TYPES": "embedding_file_types",
+        "SUPPORTS_EMBEDDINGS": "embeddings",
+        "SUPPORTS_UNLOAD": "unload",
+        "SUPPORTS_LOGPROBS": "logprobs",
+        "SUPPORTS_WEB_SEARCH": "web_search",
+        "SUPPORTS_CODE_EXECUTION": "code_execution",
+        "SUPPORTS_SPARE_GPU": "spare_gpu",
+    }
+
+    # Public attributes that are not capabilities, each with the reason.
+    _EXCLUDED = {
+        "REQUIRES_API_KEY": "a credential check, reported as ProviderInfo.requires_api_key",
+        "SECRETS_KEY": "where the credential is read from",
+        "PROBE_PATH": "how list_providers() finds a local server",
+        "REMOTE": "reported as ProviderInfo.local, and folded into spare_gpu",
+        "TOOL_CHOICE_FIELD": "picks the route only: tool_choice='none' works everywhere",
+    }
+
+    @staticmethod
+    def _public(cls) -> set[str]:
+        return {a for a in dir(cls) if re.fullmatch(r"[A-Z][A-Z0-9_]*", a)}
+
+    def test_every_public_attribute_is_classified(self) -> None:
+        from unified_ai_client.providers.base import BaseProvider
+
+        self.assertEqual(
+            self._public(BaseProvider), set(self._MAPPED) | set(self._EXCLUDED)
+        )
+
+    def test_the_mapping_names_real_fields(self) -> None:
+        from dataclasses import fields
+
+        from unified_ai_client.models import Capabilities
+
+        self.assertEqual(
+            set(self._MAPPED.values()), {f.name for f in fields(Capabilities)}
+        )
+
+    def test_no_capability_flag_hides_on_a_subclass(self) -> None:
+        from unified_ai_client.providers.base import BaseProvider
+
+        base = self._public(BaseProvider)
+        for name in _PROVIDER_CLASSES:
+            with self.subTest(provider=name):
+                extra = self._public(_provider_class_by_name(name)) - base
+                self.assertEqual(
+                    {a for a in extra if a.startswith(("SUPPORTS_", "SUPPORTED_"))},
+                    set(),
+                )
+
+    def test_each_field_reads_its_flag(self) -> None:
+        for name in _PROVIDER_CLASSES:
+            cls = _provider_class_by_name(name)
+            caps = cls.capabilities()
+            for attr, field_name in self._MAPPED.items():
+                with self.subTest(provider=name, field=field_name):
+                    declared = getattr(cls, attr)
+                    if field_name == "spare_gpu":
+                        declared = cls.REMOTE or declared
+                    self.assertEqual(getattr(caps, field_name), declared)
+
+    def test_spare_gpu_agrees_with_the_refusal(self) -> None:
+        """The field says exactly what _check_spare_gpu() accepts."""
+        from unified_ai_client.client import _check_spare_gpu
+        from unified_ai_client.exceptions import UnsupportedOperationError
+
+        for name in _PROVIDER_CLASSES:
+            cls = _provider_class_by_name(name)
+            prov = cls.__new__(cls)
+            with self.subTest(provider=name):
+                if cls.capabilities().spare_gpu:
+                    _check_spare_gpu(prov, True)
+                else:
+                    with self.assertRaises(UnsupportedOperationError):
+                        _check_spare_gpu(prov, True)
+
+    def test_values_are_copies(self) -> None:
+        """A consumer editing what it got cannot change the adapter."""
+        caps = _provider_class_by_name("ollama").capabilities()
+        caps.file_extensions.clear()
+        self.assertTrue(_provider_class_by_name("ollama").capabilities().file_extensions)
 
 
 class TestCodeExecution(ProviderRegistryIsolation):

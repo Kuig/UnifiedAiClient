@@ -390,7 +390,7 @@ installed (`google`) is left out.
 from unified_ai_client import list_providers
 
 for p in list_providers():
-    print(p.name, sorted(p.file_types))
+    print(p.name, sorted(p.capabilities.file_types), p.capabilities.web_search)
 ```
 
 ### `list_models`
@@ -446,7 +446,10 @@ def list_loaded_models(provider: str, *, timeout: int | None = None) -> list[Loa
 | `provider` | `str` | required | Provider name, for example `"ollama"`. |
 | `timeout` | `int \| None` | `None` | Seconds to wait. `None` uses the provider's configured timeout. |
 
-**Returns:** one [`LoadedModel`](#loadedmodel) per resident model.
+**Returns:** one [`LoadedModel`](#loadedmodel) per resident model. Its `owned` says
+whether this process will release it at exit: a model loaded through `call_ai()`,
+`warm_up()` or `preload_model()` is, one another process loaded or one only reused under
+`spare_gpu` is not.
 
 | Provider | Answer |
 |---|---|
@@ -461,7 +464,7 @@ and the usual HTTP and connection errors, never turned into an empty list.
 from unified_ai_client import list_loaded_models
 
 for m in list_loaded_models("ollama"):
-    print(m.id, m.placement, m.context_length, m.expires_at)
+    print(m.id, m.placement, m.context_length, m.expires_at, m.owned)
 ```
 
 ### `silence_sdks`
@@ -637,18 +640,17 @@ def validate_files(
 file; [`UnsupportedFileError`](#unsupportedfileerror) if a file's class is neither text nor
 supported, or its extension is outside the narrowing.
 
-Read both capability attributes from the provider rather than from
-[`ProviderInfo`](#providerinfo), whose `file_types` does not carry the extension
-narrowing:
+Read both from the provider's [`Capabilities`](#capabilities), where
+`file_extensions` carries the extension narrowing:
 
 ```python
 from unified_ai_client import UnsupportedFileError, get_provider, validate_files
 
-provider = get_provider("ollama")
+caps = get_provider("ollama").capabilities()
 try:
     validate_files(
         ["photo.png", "talk.ogg"], "ollama",
-        provider.SUPPORTED_FILE_TYPES, extensions=provider.SUPPORTED_EXTENSIONS,
+        caps.file_types, extensions=caps.file_extensions,
     )
 except UnsupportedFileError as exc:
     print(exc)   # Ollama decodes audio only as WAV, MP3 or FLAC
@@ -677,6 +679,7 @@ The standard response object returned by `call_ai()`.
 | `grounding` | `Grounding \| None` | `None` | The searches and sources when `web_search=True`, `None` otherwise. Empty when the model answered without searching. |
 | `code_execution` | `CodeExecution \| None` | `None` | The code that ran and the files it produced when `code_execution=True`, `None` otherwise. Empty when the model answered without running code. |
 | `message` | `dict \| None` | `None` | This turn as a `messages` entry, ready to append: `role`, `content`, `tool_calls` (`id`, `name`, `arguments`) and an opaque, JSON-serialisable `provider_state` that the same provider replays as it is. Every built-in adapter sets it. |
+| `spare_gpu` | `str \| None` | `None` | What `spare_gpu=True` did on the attempt that answered, `None` when it was not asked for: `"reuse"` (already in memory, used where it was), `"cpu"` (loaded on the CPU beside a model holding GPU memory), `"load"` (loaded normally, nobody on the GPU), `"remote"` (a cloud provider, nothing loaded here), `"delegated"` (a script got the flag and reported nothing back). |
 
 ### `ToolDefinition`
 
@@ -798,9 +801,27 @@ One usable provider, as returned by [`list_providers`](#list_providers). Frozen.
 | `name` | `str` | Registry name, the value to pass as `provider=`. |
 | `local` | `bool` | `True` for a local server or a subprocess, `False` for a cloud endpoint. |
 | `requires_api_key` | `bool` | Whether the provider needs a credential. |
-| `file_types` | `frozenset[str]` | Attachment classes it carries natively (`image`, `audio`, `video`, `document`). Text is always accepted and never listed. Empty for `script`, which declares nothing. |
-| `supports_unload` | `bool` | Whether it keeps a model resident and can release it. |
-| `supports_embeddings` | `bool` | Whether the provider serves embeddings (`get_embedding()` and `get_embeddings()`). |
+| `capabilities` | [`Capabilities`](#capabilities) | What it accepts, as `BaseProvider.capabilities()` reports it. |
+
+### `Capabilities`
+
+What a provider accepts, as its adapter declares it. Returned by
+`BaseProvider.capabilities()`, a classmethod, so `get_provider(name).capabilities()` works
+for a provider `list_providers()` does not list; carried by [`ProviderInfo`](#providerinfo).
+Frozen. A property of the provider, not of a model: a model can still lack what its
+provider accepts, which [`ModelInfo`](#modelinfo) may say.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `file_types` | `frozenset[str]` | required | Attachment classes it carries natively (`image`, `audio`, `video`, `document`). Text is always accepted and never listed. Empty for `script`, which declares nothing. |
+| `file_extensions` | `dict[str, frozenset[str]]` | `{}` | For a class whose endpoint decodes only some of its extensions, the ones it takes, for chat and embeddings alike. A class absent here takes every extension. |
+| `embedding_file_types` | `frozenset[str]` | `frozenset()` | File classes it can embed beside text. |
+| `embeddings` | `bool` | `False` | Whether `get_embedding()` and `get_embeddings()` work. |
+| `unload` | `bool` | `False` | Whether it keeps a model resident and can release it. |
+| `logprobs` | `bool` | `False` | Whether `call_ai(logprobs=...)` is honoured. |
+| `web_search` | `bool` | `False` | Whether `call_ai(web_search=True)` is honoured. |
+| `code_execution` | `bool` | `False` | Whether `call_ai(code_execution=True)` is honoured. |
+| `spare_gpu` | `bool` | `False` | Whether `spare_gpu=True` is honoured: by every cloud provider, which loads nothing on this machine, and by a local one that can steer where a model loads. |
 
 ### `ModelInfo`
 
@@ -833,6 +854,7 @@ Every field after `provider` is `None` when the server does not report it.
 | `context_length` | `int \| None` | `None` | The context window it was loaded with, in tokens. |
 | `expires_at` | `datetime \| None` | `None` | When it is released unless a request reaches it first, timezone-aware. Centuries away under `keep_alive=-1`. |
 | `digest` | `str \| None` | `None` | Digest of the tag it was loaded under. |
+| `owned` | `bool` | `False` | Whether this process will release it: it is among the models `cleanup()` unloads at exit. `False` for a model another process loaded and for one only reused under `spare_gpu`. |
 
 The property `placement` derives where it sits: `"gpu"`, `"cpu"`, `"split"` across both,
 or `None` when the sizes are unknown.
@@ -861,7 +883,9 @@ a model resident at all, `SUPPORTS_EMBEDDINGS` whether `embed()` is implemented,
 whether its models run somewhere other than this machine (a cloud endpoint), and
 `SUPPORTS_SPARE_GPU` whether a local adapter acts on `spare_gpu=True` (a `REMOTE` one
 honours it without the flag, and one with the flag also accepts a `spare_gpu` keyword on
-`warm_up()` and `preload_model()`).
+`warm_up()` and `preload_model()`). The classmethod `capabilities()` gathers what a
+consumer needs from these into a [`Capabilities`](#capabilities); read that rather than
+the attributes.
 
 `call()` is the only abstract method. `preload_model()`, `warm_up()`, `unload_model()`,
 `cleanup()`, `list_models()`, `list_loaded_models()`, `embed()` and `get_embedding()` are

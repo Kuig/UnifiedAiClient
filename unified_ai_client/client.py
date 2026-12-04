@@ -12,7 +12,7 @@ from unified_ai_client.models import (
     AiRequest,
     AiResponse,
     EmbeddingRequest,
-    LoadedModel,
+    GpuPlan,
     ModelInfo,
     ToolDefinition,
     ToolResult,
@@ -208,10 +208,13 @@ def call_ai(
             "a fresh turn."
         )
 
-    send = _sparing_gpu(prov.call, prov, provider, model) if spare_gpu else prov.call
+    sparer = _GpuSparer(prov.call, prov, provider, model) if spare_gpu else None
     response, elapsed = _invoke(
-        send, request, provider, model, max_retries, retry_base_delay
+        sparer or prov.call, request, provider, model, max_retries, retry_base_delay
     )
+    # An adapter that learned the outcome itself (a script reporting it) wins.
+    if sparer is not None and response.spare_gpu is None and sparer.plan is not None:
+        response.spare_gpu = sparer.plan.action
     _log.info(
         "call_ai success: provider=%s model=%s elapsed=%.2fs input_tokens=%d output_tokens=%d",
         provider, model, elapsed, response.input_tokens, response.output_tokens,
@@ -346,31 +349,73 @@ def _check_spare_gpu(prov: Any, spare_gpu: bool) -> None:
         )
 
 
-def _sparing_gpu(send: Any, prov: Any, provider: str, model: str) -> Any:
-    """Wrap a provider method so that each attempt plans ``spare_gpu`` afresh.
+class _GpuSparer:
+    """Wraps a provider method so that each attempt plans ``spare_gpu`` afresh.
 
     Planned per attempt rather than once, because a retry may come seconds
     later and find another state. The model is recorded for release at exit
-    only when the plan loads it: a resident instance reused here belongs to
-    whoever loaded it, and unloading it at this process's exit would evict
-    precisely the model the flag exists to spare.
+    only when the plan does not reuse it: a resident instance reused here
+    belongs to whoever loaded it, and unloading it at this process's exit would
+    evict precisely the model the flag exists to spare.
+
+    Attributes:
+        plan: The plan of the latest attempt, the one that answered once
+            ``_invoke()`` returns; what ``AiResponse.spare_gpu`` reports.
+    """
+
+    def __init__(self, send: Any, prov: Any, provider: str, model: str) -> None:
+        """Remember what each attempt needs.
+
+        Args:
+            send: The bound provider method, ``call`` or ``embed``.
+            prov: The resolved provider.
+            provider: Registry name, for the loaded-model record.
+            model: The model the request is for.
+        """
+        self._send = send
+        self._prov = prov
+        self._provider = provider
+        self._model = model
+        self.plan: GpuPlan | None = None
+
+    def __call__(self, request: Any) -> Any:
+        """Plan, record unless reusing, and send one attempt."""
+        self.plan = self._prov._plan_spare_gpu(self._model)
+        if self.plan.action != "reuse":
+            _record_loaded(self._provider, self._prov, self._model)
+        return self._send(replace(request, spare_gpu=self.plan))
+
+
+def _spare_gpu_kwargs(
+    prov: Any, provider: str, model: str, spare_gpu: bool, caller: str
+) -> dict[str, Any] | None:
+    """The ``spare_gpu`` keyword for a provider's load hook, planned now.
+
+    Shared by ``preload_model()`` and ``warm_up()``, which send one request
+    without retries and so plan once.
 
     Args:
-        send: The bound provider method, ``call`` or ``embed``.
         prov: The resolved provider.
-        provider: Registry name, for the loaded-model record.
-        model: The model the request is for.
+        provider: Registry name, for the log.
+        model: The model to load.
+        spare_gpu: What the caller asked for.
+        caller: The public function, for the log.
 
     Returns:
-        A callable taking the request, for ``_invoke()``.
+        ``{}`` when there is nothing to add, ``{"spare_gpu": plan}`` for an
+        adapter that takes the plan, or ``None`` when the model is already
+        resident and nothing must be sent or recorded.
     """
-    def attempt(request: Any) -> Any:
-        plan = prov._plan_spare_gpu(model)
-        if not plan.reuse:
-            _record_loaded(provider, prov, model)
-        return send(replace(request, spare_gpu=plan))
-
-    return attempt
+    if not spare_gpu:
+        return {}
+    plan = prov._plan_spare_gpu(model)
+    if plan.action == "reuse":
+        _log.info(
+            "%s('%s', '%s'): already resident, left as it is (spare_gpu)",
+            caller, provider, model,
+        )
+        return None
+    return {"spare_gpu": plan} if getattr(prov, "SUPPORTS_SPARE_GPU", False) else {}
 
 
 def _rate_limit(prov: Any, sleep_time: int | None) -> None:
@@ -524,18 +569,12 @@ def preload_model(
         configure_provider(provider, **config_kwargs)
 
     prov = get_provider(provider)
-    kwargs: dict[str, Any] = {"context_size": context_size, "extra_options": extra_options}
-    if spare_gpu:
-        plan = prov._plan_spare_gpu(model)
-        if plan.reuse:
-            _log.info(
-                "preload_model('%s', '%s'): already resident, left as it is (spare_gpu)",
-                provider, model,
-            )
-            return
-        if getattr(prov, "SUPPORTS_SPARE_GPU", False):
-            kwargs["spare_gpu"] = plan
-    prov.preload_model(model, keep_alive, **kwargs)
+    sparing = _spare_gpu_kwargs(prov, provider, model, spare_gpu, "preload_model")
+    if sparing is None:
+        return
+    prov.preload_model(
+        model, keep_alive, context_size=context_size, extra_options=extra_options, **sparing
+    )
     _record_loaded(provider, prov, model)
 
 
@@ -617,19 +656,13 @@ def warm_up(
     try:
         prov = get_provider(provider)
         _check_spare_gpu(prov, spare_gpu)
-        kwargs: dict[str, Any] = {"keep_alive": keep_alive, "timeout": timeout}
-        if spare_gpu:
-            plan = prov._plan_spare_gpu(model)
-            if plan.reuse:
-                # Ready, and not ours to release at exit: nothing is recorded.
-                _log.info(
-                    "Warm-up for provider '%s' model '%s': already resident, "
-                    "left as it is (spare_gpu)", provider, model,
-                )
-                return True
-            if getattr(prov, "SUPPORTS_SPARE_GPU", False):
-                kwargs["spare_gpu"] = plan
-        result = prov.warm_up(model, file_paths, **kwargs)
+        sparing = _spare_gpu_kwargs(prov, provider, model, spare_gpu, "warm_up")
+        if sparing is None:
+            # Ready, and not ours to release at exit: nothing is recorded.
+            return True
+        result = prov.warm_up(
+            model, file_paths, keep_alive=keep_alive, timeout=timeout, **sparing
+        )
     except Exception as exc:
         _log.warning("Warm-up failed for provider '%s' (%s): %s", provider, model, exc)
         return False
@@ -661,30 +694,6 @@ def list_models(provider: str, *, timeout: int | None = None) -> list[ModelInfo]
             (``script``).
     """
     return get_provider(provider).list_models(timeout=timeout)
-
-
-def list_loaded_models(provider: str, *, timeout: int | None = None) -> list[LoadedModel]:
-    """List the models a provider holds in memory on this machine, and where.
-
-    Queries the provider live, so the answer is the state of the moment and
-    may be stale a second later. A cloud provider holds nothing here and
-    answers ``[]`` without a request. Errors are not swallowed: an empty list
-    would read as "nothing is loaded".
-
-    Args:
-        provider: Provider name.
-        timeout: Seconds to wait. ``None`` uses the provider's configured
-            timeout.
-
-    Returns:
-        One ``LoadedModel`` per resident model.
-
-    Raises:
-        ValueError: If the provider is unknown.
-        UnsupportedOperationError: If the provider runs models locally but
-            cannot report them (``lmstudio``, ``llamacpp``, ``script``).
-    """
-    return get_provider(provider).list_loaded_models(timeout=timeout)
 
 
 def get_embedding(
@@ -867,7 +876,7 @@ def _embed(
     _check_spare_gpu(prov, spare_gpu)
     if not spare_gpu:
         _record_loaded(provider, prov, model)
-    send = _sparing_gpu(prov.embed, prov, provider, model) if spare_gpu else prov.embed
+    send = _GpuSparer(prov.embed, prov, provider, model) if spare_gpu else prov.embed
     effective_timeout = _resolve_timeout(prov, timeout)
 
     vectors: list[list[float]] = []

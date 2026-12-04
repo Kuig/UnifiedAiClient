@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Capabilities`, returned by the classmethod `BaseProvider.capabilities()` and carried by
+  `ProviderInfo.capabilities`: file classes and the extensions their endpoint decodes,
+  embeddable file classes, and whether embeddings, unload, `logprobs`, `web_search`,
+  `code_execution` and `spare_gpu` are honoured. Until now `ProviderInfo` exposed three of
+  these, and the flags declared after it never reached a consumer; a contract test now fails
+  when a public adapter attribute is neither a capability nor excluded on purpose.
+- `AiResponse.spare_gpu` reports what `spare_gpu=True` did on the attempt that answered:
+  `"reuse"`, `"cpu"`, `"load"`, `"remote"` or `"delegated"`; `None` when it was not asked.
+- `LoadedModel.owned`: whether this process will release the model at exit, so a tool can
+  tell its own models from its caller's.
+- Script protocol: an optional `spare_gpu` field in the `generate` response, for the script
+  to report its outcome. Without it the caller receives `"delegated"`.
+
+### Changed
+
+- **Breaking:** `ProviderInfo` drops `file_types`, `supports_unload` and
+  `supports_embeddings`; read `capabilities.file_types`, `capabilities.unload` and
+  `capabilities.embeddings` instead.
+- `ProviderInfo.local` is derived from the adapter's `REMOTE` flag rather than from whether
+  its registry entry names a credential. The values are unchanged.
+- `spare_gpu` on Ollama asks `/api/show` for a resident model's weights once per digest
+  rather than on every attempt.
+
 ## [0.11.0] - 2026-12-03
 
 ### Added

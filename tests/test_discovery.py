@@ -26,6 +26,7 @@ from test_providers import ProviderRegistryIsolation  # noqa: E402
 
 from unified_ai_client import list_models, list_providers  # noqa: E402
 from unified_ai_client.models import ModelInfo, ProviderConfig  # noqa: E402
+from unified_ai_client.registry import _PROVIDER_SPECS, _provider_class  # noqa: E402
 
 
 def _build(module: str, class_name: str, **kwargs):
@@ -103,11 +104,21 @@ class TestListProviders(unittest.TestCase):
         groq, ollama, script = listed["groq"], listed["ollama"], listed["script"]
         self.assertFalse(groq.local)
         self.assertTrue(groq.requires_api_key)
-        self.assertEqual(groq.file_types, frozenset({"image"}))
+        self.assertEqual(groq.capabilities.file_types, frozenset({"image"}))
         self.assertTrue(ollama.local)
         self.assertFalse(ollama.requires_api_key)
-        self.assertTrue(ollama.supports_unload)
-        self.assertEqual(script.file_types, frozenset())
+        self.assertTrue(ollama.capabilities.unload)
+        self.assertEqual(script.capabilities.file_types, frozenset())
+
+    def test_capabilities_are_the_adapters_own(self) -> None:
+        """ProviderInfo carries capabilities() as it is, not a copy of some flags."""
+        listed = self._list(
+            secrets={"groq_api_key": "k"}, up={"http://localhost:11434/api/tags"}
+        )
+        for name in ("groq", "ollama", "script"):
+            with self.subTest(provider=name):
+                cls = _provider_class(_PROVIDER_SPECS[name])
+                self.assertEqual(listed[name].capabilities, cls.capabilities())
 
     def test_order_follows_the_registry(self) -> None:
         with patch("unified_ai_client.config.load_secrets", return_value={}), \

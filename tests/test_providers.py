@@ -130,7 +130,9 @@ class ProviderRegistryIsolation(unittest.TestCase):
     never really loaded; one in the second makes a later test count an upload
     it did not make. ``registry._BUILT_PROVIDERS`` is restored for the same
     reason: ``cleanup()`` walks it by name and would otherwise reach providers
-    a later test never asked for.
+    a later test never asked for. ``ollama._WEIGHTS_BY_DIGEST`` is a cache, but
+    the offline tests answer ``/api/show`` from their own tables, so an entry
+    one test cached would answer the next one's question.
     """
 
     def setUp(self) -> None:
@@ -138,6 +140,7 @@ class ProviderRegistryIsolation(unittest.TestCase):
         from unified_ai_client import registry as _client
         from unified_ai_client.providers import anthropic as _anthropic
         from unified_ai_client.providers import google as _google
+        from unified_ai_client.providers import ollama as _ollama
         self._saved_configs = dict(_client._PROVIDER_CONFIGS)
         self._saved_providers = dict(_client._PROVIDERS)
         self._saved_loaded = set(_client._LOADED_MODELS)
@@ -145,11 +148,13 @@ class ProviderRegistryIsolation(unittest.TestCase):
         self._saved_uploads = dict(_google._UPLOADED_FILES)
         self._saved_anthropic_uploads = dict(_anthropic._UPLOADED_FILES)
         self._saved_anthropic_generated = set(_anthropic._GENERATED_FILES)
+        self._saved_weights = dict(_ollama._WEIGHTS_BY_DIGEST)
 
     def tearDown(self) -> None:
         from unified_ai_client import registry as _client
         from unified_ai_client.providers import anthropic as _anthropic
         from unified_ai_client.providers import google as _google
+        from unified_ai_client.providers import ollama as _ollama
         _client._PROVIDER_CONFIGS.clear()
         _client._PROVIDER_CONFIGS.update(self._saved_configs)
         _client._PROVIDERS.clear()
@@ -164,6 +169,8 @@ class ProviderRegistryIsolation(unittest.TestCase):
         _anthropic._UPLOADED_FILES.update(self._saved_anthropic_uploads)
         _anthropic._GENERATED_FILES.clear()
         _anthropic._GENERATED_FILES.update(self._saved_anthropic_generated)
+        _ollama._WEIGHTS_BY_DIGEST.clear()
+        _ollama._WEIGHTS_BY_DIGEST.update(self._saved_weights)
         super().tearDown()
 
 

@@ -119,7 +119,9 @@ True on an OpenAI-compatible one, so set it False there if the endpoint lacks
 `tool_choice: "none"`, and `call_ai()` leaves the tool definitions out instead. `REMOTE`
 says whether the models run somewhere other than this machine: inherited True on an
 OpenAI-compatible adapter, so a local server sets it False, and a test keeps it in step
-with the secrets key in `_PROVIDER_SPECS`. A local adapter sets `SUPPORTS_SPARE_GPU` only
+with the secrets key in `_PROVIDER_SPECS`. A new capability flag belongs on `BaseProvider`
+and in `capabilities()`, or in the exclusion list of `TestCapabilities`: that test fails
+until it is one or the other. A local adapter sets `SUPPORTS_SPARE_GPU` only
 when it can steer where a model loads per request, and then implements
 `_plan_spare_gpu()`, `list_loaded_models()` and a `spare_gpu` keyword on `warm_up()` and
 `preload_model()`. For a local server, set `PROBE_PATH` to a cheap GET path,
