@@ -209,6 +209,20 @@ class TestContextLengthError(ProviderRegistryIsolation):
                     with self.assertRaises(ContextLengthError):
                         get_embedding("ollama", "m", "x")
 
+    def test_the_runner_refusing_an_input_over_num_batch_is_one_too(self) -> None:
+        """A 413 from the runner, for an input that fits num_ctx but not num_batch."""
+        with patch.object(OllamaProvider, "_post", side_effect=_http_error(_TOO_LONG, 413)):
+            with self.assertRaises(ContextLengthError) as ctx:
+                get_embedding("ollama", "m", "long", extra_options={"truncate": False})
+        self.assertEqual(ctx.exception.code, 413)
+
+    def test_another_413_keeps_its_own_type(self) -> None:
+        with patch.object(OllamaProvider, "_post",
+                          side_effect=_http_error("request body too large", 413)):
+            with self.assertRaises(NonRetryableHttpError) as ctx:
+                get_embedding("ollama", "m", "x")
+        self.assertNotIsInstance(ctx.exception, ContextLengthError)
+
     def test_another_client_error_keeps_its_own_type(self) -> None:
         with patch.object(OllamaProvider, "_post", side_effect=_http_error("invalid input type")):
             with self.assertRaises(NonRetryableHttpError) as ctx:

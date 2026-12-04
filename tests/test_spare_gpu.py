@@ -27,11 +27,13 @@ for _path in (str(_PROJECT_ROOT), str(_TESTS_DIR)):
 # Imported as a top-level module: unittest discovery puts tests/ on sys.path.
 from test_providers import (  # noqa: E402
     ProviderRegistryIsolation,
+    _first_ollama_embed_model,
     _first_ollama_model,
     _ollama_available,
 )
 
 from unified_ai_client import (  # noqa: E402
+    ContextLengthError,
     NonRetryableHttpError,
     UnsupportedOperationError,
     call_ai,
@@ -44,6 +46,7 @@ from unified_ai_client import (  # noqa: E402
 )
 from unified_ai_client import registry  # noqa: E402
 from unified_ai_client.models import GpuPlan, LoadedModel  # noqa: E402
+from unified_ai_client.providers import ollama  # noqa: E402
 from unified_ai_client.providers.ollama import OllamaProvider, _model_key  # noqa: E402
 
 _GB = 1024 ** 3
@@ -436,6 +439,135 @@ class TestSpareGpuWarmUpAndPreload(ProviderRegistryIsolation):
         self.assertNotIn("llamacpp", registry._PROVIDER_CONFIGS)
 
 
+class TestSpareGpuOwnedInstance(ProviderRegistryIsolation):
+    """A reuse sends back the load options of an instance this process loaded.
+
+    The scheduler resolves a load option left out to the server default, not to
+    the instance's value, so a reuse that dropped the num_batch this process
+    had loaded with reloaded the instance, onto the GPU and with the default
+    keep_alive: the second request of any batched workload.
+    """
+
+    _EMBED_OPTIONS = {"context_size": 8192, "num_batch": 8192, "keep_alive": "1m",
+                      "truncate": False}
+
+    def _key(self, model: str) -> tuple[str, str]:
+        return (OllamaProvider.DEFAULT_URL, _model_key(model))
+
+    def test_a_second_embedding_batch_keeps_the_instance_it_loaded(self) -> None:
+        fake = FakeOllama([
+            [_ps_entry("caller:latest")],
+            [_ps_entry("caller:latest"), _ps_entry("bge-m3:latest", vram=0, ctx=8192)],
+        ])
+        with fake.patched():
+            for _ in range(2):
+                get_embeddings("ollama", "bge-m3", ["a", "b"], spare_gpu=True,
+                               extra_options=self._EMBED_OPTIONS)
+        (_, first), (_, second) = fake.posts
+        self.assertEqual(first["options"], {"num_ctx": 8192, "num_batch": 8192, "num_gpu": 0})
+        self.assertEqual(first["keep_alive"], "1m")
+        self.assertEqual(second["options"], {"num_ctx": 8192, "num_batch": 8192})
+        self.assertNotIn("keep_alive", second)
+
+    def test_a_chat_model_keeps_its_configured_load_options(self) -> None:
+        configure_provider("ollama", num_batch=4096, num_thread=8, context_size=4096)
+        fake = FakeOllama([
+            [_ps_entry("caller:latest")],
+            [_ps_entry("caller:latest"), _ps_entry("gemma4:latest", vram=0, ctx=4096)],
+        ])
+        with fake.patched():
+            call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+            response = call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+        self.assertEqual(response.spare_gpu, "reuse")
+        self.assertEqual(fake.posts[1][1]["options"],
+                         {"num_ctx": 4096, "num_batch": 4096, "num_thread": 8})
+
+    def test_a_plain_preload_counts_as_loaded_by_this_process(self) -> None:
+        fake = FakeOllama([_ps_entry("gemma4:latest", ctx=2048)])
+        with fake.patched():
+            preload_model("ollama", "gemma4", extra_options={"num_batch": 1024})
+            call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+        self.assertEqual(fake.posts[1][1]["options"], {"num_ctx": 2048, "num_batch": 1024})
+
+    def test_the_resident_context_wins_over_the_recorded_one(self) -> None:
+        """/api/ps is the instance as the server holds it; the record a fallback."""
+        ollama._LOAD_OPTIONS[self._key("gemma4")] = {"num_ctx": 4096, "num_batch": 512}
+        for ctx, expected in ((8192, 8192), (None, 4096)):
+            entry = _ps_entry("gemma4:latest")
+            entry["context_length"] = ctx
+            fake = FakeOllama([entry])
+            with self.subTest(ps_context=ctx), fake.patched():
+                call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+                self.assertEqual(fake.posts[0][1]["options"],
+                                 {"num_ctx": expected, "num_batch": 512})
+
+    def test_another_requested_value_gives_way_with_a_warning(self) -> None:
+        ollama._LOAD_OPTIONS[self._key("bge-m3")] = {"num_batch": 8192}
+        fake = FakeOllama([_ps_entry("bge-m3:latest", vram=0, ctx=8192)])
+        with fake.patched(), \
+                self.assertLogs("unified_ai_client.providers.ollama", "WARNING") as logs:
+            get_embeddings("ollama", "bge-m3", ["a"], spare_gpu=True,
+                           extra_options={"num_batch": 2048})
+        self.assertEqual(fake.posts[0][1]["options"], {"num_ctx": 8192, "num_batch": 8192})
+        self.assertIn("num_batch 8192 instead of 2048", logs.output[0])
+
+    def test_an_instance_another_process_loaded_gets_no_load_option(self) -> None:
+        fake = FakeOllama([_ps_entry("gemma4:latest", ctx=8192)])
+        with fake.patched():
+            call_ai("ollama", "gemma4", "hi", spare_gpu=True,
+                    extra_options={"num_batch": 4096})
+        self.assertEqual(fake.posts[0][1]["options"], {"num_ctx": 8192})
+        self.assertNotIn(self._key("gemma4"), ollama._LOAD_OPTIONS, "a reuse loads nothing")
+
+    def test_an_unloaded_model_is_no_longer_restored(self) -> None:
+        fake = FakeOllama([_ps_entry("gemma4:latest", ctx=8192)])
+        with fake.patched():
+            call_ai("ollama", "gemma4", "hi", extra_options={"num_batch": 4096})
+            unload_model("ollama", "gemma4")
+            call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+        self.assertNotIn(self._key("gemma4"), ollama._LOAD_OPTIONS)
+        self.assertEqual(fake.posts[-1][1]["options"], {"num_ctx": 8192})
+
+    def test_a_refused_input_still_records_the_load(self) -> None:
+        """The scheduler loads the model before the runner refuses the input."""
+        too_long = NonRetryableHttpError(
+            "http://localhost:11434/api/embed", 413,
+            "the input length exceeds the context length", None, "{}",
+        )
+        fake = FakeOllama([_ps_entry("caller:latest")], post_errors=[too_long])
+        with fake.patched(), self.assertRaises(ContextLengthError) as ctx:
+            get_embeddings("ollama", "bge-m3", ["long"], spare_gpu=True,
+                           extra_options=self._EMBED_OPTIONS)
+        self.assertEqual(ctx.exception.code, 413)
+        self.assertEqual(ollama._LOAD_OPTIONS[self._key("bge-m3")],
+                         {"num_ctx": 8192, "num_batch": 8192})
+
+    def test_a_transport_error_records_nothing(self) -> None:
+        reset = urllib.error.URLError("reset")
+        fake = FakeOllama([], post_errors=[reset, reset])
+        with fake.patched(), self.assertRaises(urllib.error.URLError):
+            call_ai("ollama", "gemma4", "hi", extra_options={"num_batch": 4096},
+                    max_retries=1, retry_base_delay=0)
+        self.assertNotIn(self._key("gemma4"), ollama._LOAD_OPTIONS)
+
+    def test_a_tag_on_the_same_weights_finds_the_options_of_the_resident(self) -> None:
+        fake = FakeOllama(
+            [_ps_entry("gemma4:e2b", ctx=4096)],
+            weights={"gemma4:e2b": "sha256-w", "my-tool": "sha256-w"},
+        )
+        with fake.patched():
+            call_ai("ollama", "gemma4:e2b", "hi", extra_options={"num_thread": 6})
+            call_ai("ollama", "my-tool", "hi", spare_gpu=True)
+        self.assertEqual(fake.posts[1][1]["options"], {"num_ctx": 4096, "num_thread": 6})
+
+    def test_another_server_has_its_own_record(self) -> None:
+        ollama._LOAD_OPTIONS[("http://gpu-box:11434", "gemma4:latest")] = {"num_batch": 4096}
+        fake = FakeOllama([_ps_entry("gemma4:latest", ctx=8192)])
+        with fake.patched():
+            call_ai("ollama", "gemma4", "hi", spare_gpu=True)
+        self.assertEqual(fake.posts[0][1]["options"], {"num_ctx": 8192})
+
+
 class TestSpareGpuOtherProviders(ProviderRegistryIsolation):
     """Refused where it cannot be honoured, a no-op in the cloud, a field for a script."""
 
@@ -601,6 +733,72 @@ class TestSpareGpuLive(ProviderRegistryIsolation):
         self.assertEqual(self._resident().placement, "cpu")
         call_ai("ollama", self._model, "Say OK.", max_tokens=1, spare_gpu=True)
         self.assertEqual(self._resident().placement, "cpu")
+
+
+class TestSpareGpuOwnedLive(ProviderRegistryIsolation):
+    """An embedding instance this process loaded on the CPU stays as it was loaded.
+
+    The case that found the bug: a chat model holds the GPU, a tool embeds in
+    batches with its own ``num_batch``. The first batch loads the embedding
+    model on the CPU; the second, a reuse, used to drop ``num_batch``, which
+    the scheduler resolves to its default and so reloaded the instance onto
+    the GPU with the default batch, refusing an input over 2048 tokens.
+    """
+
+    _OPTIONS = {"context_size": 8192, "num_batch": 8192, "keep_alive": "1m",
+                "truncate": False}
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not _ollama_available():
+            self.skipTest("Ollama not reachable at localhost:11434")
+        self._chat = _first_ollama_model()
+        self._embed = _first_ollama_embed_model()
+        if not self._chat or not self._embed:
+            self.skipTest("Needs a chat model and an embedding model")
+        # An earlier live test may have left either resident, on the GPU: the
+        # first batch must find the embedding model absent to load it itself.
+        self._unload()
+
+    def tearDown(self) -> None:
+        self._unload()
+        super().tearDown()
+
+    def _unload(self) -> None:
+        for model in (self._chat, self._embed):
+            unload_model("ollama", model)
+
+    def _resident(self, model: str) -> LoadedModel | None:
+        key = _model_key(model)
+        return next((m for m in list_loaded_models("ollama") if _model_key(m.id) == key), None)
+
+    def test_a_second_batch_keeps_the_cpu_instance_it_loaded(self) -> None:
+        from unified_ai_client import get_provider
+
+        provider = get_provider("ollama")
+        context = provider._model_info(
+            self._embed, provider._post("/api/show", {"model": self._embed}, 30)
+        ).context_length
+        if not context or context < 4096:
+            self.skipTest(f"'{self._embed}' has too short a context for the long input")
+        provider.preload_model(self._chat, "10m")
+        if (self._resident(self._chat).vram or 0) <= 0:
+            self.skipTest("The chat model did not load on a GPU")
+
+        get_embeddings("ollama", self._embed, ["short"], spare_gpu=True,
+                       extra_options=self._OPTIONS)
+        first = self._resident(self._embed)
+        self.assertEqual(first.placement, "cpu")
+
+        # About 3000 tokens: over the default batch, within the 8192 loaded.
+        [vector] = get_embeddings("ollama", self._embed, ["hello " * 3000], spare_gpu=True,
+                                  extra_options=self._OPTIONS)
+        self.assertTrue(vector)
+        second = self._resident(self._embed)
+        self.assertEqual(second.placement, "cpu", "reloaded onto the GPU")
+        self.assertEqual(second.size, first.size, "reloaded with other load options")
+        self.assertLess(second.expires_at - datetime.now(timezone.utc), timedelta(minutes=2),
+                        "reloaded with the default keep_alive")
 
 
 if __name__ == "__main__":

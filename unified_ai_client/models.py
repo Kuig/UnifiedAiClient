@@ -406,6 +406,11 @@ class GpuPlan:
             adapter hands the flag on (``script``) and the decision with it.
         context_length: With ``"reuse"``, the resident instance's context
             window, sent back unchanged so the server does not reload it.
+        load_options: With ``"reuse"``, the load options (``num_batch``,
+            ``num_thread``, ...) this process loaded the resident instance
+            with, as ``(name, value)`` pairs, sent back for the same reason.
+            ``None`` when another process loaded it: the server does not
+            report them.
 
     Raises:
         ValueError: On an action outside ``ACTIONS``.
@@ -416,6 +421,7 @@ class GpuPlan:
 
     action: str
     context_length: int | None = None
+    load_options: tuple[tuple[str, Any], ...] | None = None
 
     def __post_init__(self) -> None:
         if self.action not in self.ACTIONS:

@@ -132,7 +132,9 @@ class ProviderRegistryIsolation(unittest.TestCase):
     reason: ``cleanup()`` walks it by name and would otherwise reach providers
     a later test never asked for. ``ollama._WEIGHTS_BY_DIGEST`` is a cache, but
     the offline tests answer ``/api/show`` from their own tables, so an entry
-    one test cached would answer the next one's question.
+    one test cached would answer the next one's question. ``ollama._LOAD_OPTIONS``
+    is restored too: an entry one test recorded would make a later reuse send
+    load options that test never asked for.
     """
 
     def setUp(self) -> None:
@@ -149,6 +151,7 @@ class ProviderRegistryIsolation(unittest.TestCase):
         self._saved_anthropic_uploads = dict(_anthropic._UPLOADED_FILES)
         self._saved_anthropic_generated = set(_anthropic._GENERATED_FILES)
         self._saved_weights = dict(_ollama._WEIGHTS_BY_DIGEST)
+        self._saved_load_options = dict(_ollama._LOAD_OPTIONS)
 
     def tearDown(self) -> None:
         from unified_ai_client import registry as _client
@@ -171,6 +174,8 @@ class ProviderRegistryIsolation(unittest.TestCase):
         _anthropic._GENERATED_FILES.update(self._saved_anthropic_generated)
         _ollama._WEIGHTS_BY_DIGEST.clear()
         _ollama._WEIGHTS_BY_DIGEST.update(self._saved_weights)
+        _ollama._LOAD_OPTIONS.clear()
+        _ollama._LOAD_OPTIONS.update(self._saved_load_options)
         super().tearDown()
 
 

@@ -174,14 +174,15 @@ and picks one of three outcomes:
 
 | The requested model is | What is sent |
 |---|---|
-| Already in memory, on the GPU or the CPU | No load option (`num_gpu`, `num_batch`, `num_thread`, ...), the resident `num_ctx` back, no `keep_alive`: the instance is used where it is, as it is |
+| Already in memory, on the GPU or the CPU | The resident `num_ctx` back, no `num_gpu` and no `keep_alive`; the other load options (`num_batch`, `num_thread`, ...) as this process loaded the instance, or none if another process did: the instance is used where it is, as it is |
 | Not in memory, while another model holds GPU memory | `num_gpu: 0`, so it loads on the CPU only |
 | Not in memory, with nothing on the GPU | A normal load, since there is nobody to evict |
 
 The first row is what keeps the caller's model in place when the tool asks for the same
 one. Ollama reloads a model when a request differs from the loaded instance on any load
 option, so the tool's own `context_size`, registered or per call, gives way to the
-resident one, with a warning when they differ. Leaving `num_gpu` unset lets the server
+resident one, with a warning when they differ, and so do the other load options of an
+instance this process loaded. Leaving `num_gpu` unset lets the server
 serve the request wherever the instance sits, and leaving `keep_alive` out keeps the
 caller's residency. A tag built on the same weights as a resident model (a custom
 Modelfile over it) is served by that same instance, so it is reused too.
@@ -216,8 +217,10 @@ Some limits are out of reach of a request:
   least recently used model.
 - A caller whose model had expired, asking for it again without a `num_gpu` of its own,
   finds the tool's CPU instance and runs there.
-- `/api/ps` does not report the `num_batch` or `num_thread` a model was loaded with. A
-  reuse leaves them out, which reloads the model if the caller had changed them.
+- `/api/ps` does not report the `num_batch` or `num_thread` a model was loaded with. For
+  an instance another process loaded, a reuse leaves them out, which reloads the model if
+  that process had changed them. For one this process loaded, the reuse sends back what it
+  loaded with; if another process has reloaded it since with other values, it reloads too.
 - With `OLLAMA_NUM_PARALLEL=1`, a sub-task on the caller's own model replaces the caller's
   prompt cache, so the caller's next turn processes its prompt again.
 - Without `spare_gpu` nothing changes: a tool that uses its caller's model unloads it at

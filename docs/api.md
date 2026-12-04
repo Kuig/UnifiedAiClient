@@ -967,7 +967,8 @@ embedding model without the encoder.
 
 An input is longer than the model's context window and truncation is off: raised by
 `ollama` when `get_embedding()` or `get_embeddings()` passes `truncate: False`, which
-Ollama answers with a 400. Subclasses `NonRetryableHttpError`, so every handler for that
+Ollama answers with a 400, or with a 413 when the input fits the context but not the batch
+(`num_batch`). Subclasses `NonRetryableHttpError`, so every handler for that
 class, `ProviderHttpError` or `urllib.error.HTTPError` still catches it, and it is never
 retried.
 

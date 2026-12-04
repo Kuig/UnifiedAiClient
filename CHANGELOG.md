@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-04
+
+### Fixed
+
+- `spare_gpu=True` on Ollama no longer reloads an instance this process loaded itself. A
+  reuse left out every load option, and the server resolves a missing `num_batch` or
+  `num_thread` to its default rather than to the instance's value, so the second request
+  of a batched workload reloaded the model it had just put on the CPU: onto the GPU, beside
+  the caller's model, with the default batch and `keep_alive`. The load options this
+  process sends are now remembered per server and model, and a reuse sends them back. An
+  instance another process loaded is reused as before.
+- `ollama` embeddings: the 413 Ollama answers for an input that fits the context but not
+  the batch (`num_batch`) is raised as `ContextLengthError`, like the 400 for an input over
+  the context, instead of a plain `NonRetryableHttpError`.
+
 ## [0.12.0] - 2026-12-04
 
 ### Added
@@ -798,7 +813,8 @@ is the intended correction: that retry could never have succeeded.
 
 - First release. `call_ai()` as the single entry point, returning a normalised `AiResponse`.
 
-[Unreleased]: https://github.com/Kuig/UnifiedAiClient/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Kuig/UnifiedAiClient/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/Kuig/UnifiedAiClient/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/Kuig/UnifiedAiClient/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Kuig/UnifiedAiClient/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Kuig/UnifiedAiClient/compare/v0.9.2...v0.10.0
